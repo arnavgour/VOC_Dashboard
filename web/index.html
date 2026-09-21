@@ -11,6 +11,12 @@
   <header>
     <h1>VOC Dashboard</h1>
     <div class="pills">
+      <label class="toggle" title="Off = read the real Wio Terminal over USB serial">
+        <input type="checkbox" id="sim-toggle">
+        <span class="track"><span class="knob"></span></span>
+        <span id="sim-text">Simulation</span>
+      </label>
+      <select id="port-select" title="Serial port"></select>
       <span class="pill" id="pill-source">serial: …</span>
       <span class="pill" id="pill-influx">influx: …</span>
       <span class="pill" id="pill-rate">0.0 Hz</span>

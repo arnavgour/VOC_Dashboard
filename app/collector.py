@@ -70,8 +70,10 @@ class Collector:
         self.notes: str = ""
         self.columns: List[str] = list(settings.field_names)
         self.last_sample: Optional[Dict[str, float]] = None
+        self.last_sample_at: Optional[float] = None
         self.total_samples = 0
         self.source_state = "starting"
+        self.source_mode = "serial"   # "serial" | "simulate"
         self.source_error: Optional[str] = None
         self.raw_tail: List[str] = []
 
@@ -128,6 +130,7 @@ class Collector:
         with self._lock:
             self.total_samples += 1
             self.last_sample = sample
+            self.last_sample_at = timestamp_ns / 1e9
             if list(sample.keys()) != self.columns:
                 self.columns = list(sample.keys())
 
@@ -166,6 +169,13 @@ class Collector:
                     "item": tags["item"] if tags else None,
                 }
             )
+
+    def reset_stream(self) -> None:
+        """Clear per-source state so a new source starts from a clean slate."""
+        with self._lock:
+            self.last_sample = None
+            self.last_sample_at = None
+            self.raw_tail.clear()
 
     def on_raw(self, line: str) -> None:
         with self._lock:
@@ -212,8 +222,16 @@ class Collector:
     def status(self) -> dict:
         with self._lock:
             return {
-                "source": {"state": self.source_state, "error": self.source_error,
-                           "port": self.settings.serial_port},
+                "source": {
+                    "state": self.source_state,
+                    "mode": self.source_mode,
+                    "error": self.source_error,
+                    "port": self.settings.serial_port,
+                    "silent_for_s": (
+                        round(time.time() - self.last_sample_at, 1)
+                        if self.last_sample_at else None
+                    ),
+                },
                 "columns": self.columns,
                 "item": self.item,
                 "notes": self.notes,

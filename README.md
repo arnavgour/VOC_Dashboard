@@ -35,6 +35,15 @@ Find the Wio Terminal's port:
 
 Then open <http://127.0.0.1:8000>.
 
+The **Simulation** toggle at the top right switches between fake data and the
+real board without restarting the server; turning it off reveals a port picker.
+The first status pill always tells you which one you are looking at, and reads
+`no data from <port>` if a port opens but nothing arrives — which is what
+happens if you pick a Bluetooth device, or the board isn't printing CSV.
+
+Switching sources clears the charts and ends any recording in progress, so a
+session can never contain a mix of simulated and real readings.
+
 ## Collecting a labelled sample
 
 1. Readings stream to the charts continuously. Nothing is saved yet — let the

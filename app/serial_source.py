@@ -17,11 +17,38 @@ StatusCallback = Callable[[str, Optional[str]], None]
 RawCallback = Callable[[str], None]
 
 
-def list_ports() -> List[Dict[str, str]]:
-    return [
-        {"device": p.device, "description": p.description, "hwid": p.hwid}
-        for p in sorted(serial.tools.list_ports.comports())
-    ]
+SEEED_VID = 0x2886  # Seeed Studio, i.e. the Wio Terminal
+
+
+def list_ports() -> List[Dict[str, object]]:
+    """Serial ports, most plausible board first.
+
+    macOS lists every paired Bluetooth device as a serial port. Those open
+    successfully and then deliver nothing, which looks identical to a working
+    connection, so rank the real USB devices above them.
+    """
+    ports = []
+    for p in serial.tools.list_ports.comports():
+        name = p.device.lower()
+        if p.vid == SEEED_VID:
+            rank = 0
+        elif "usbmodem" in name or "usbserial" in name or "ttyacm" in name or "ttyusb" in name:
+            rank = 1
+        else:
+            rank = 2
+        ports.append(
+            {
+                "device": p.device,
+                "description": p.description or "",
+                "hwid": p.hwid or "",
+                "likely": rank < 2,
+                "_rank": rank,
+            }
+        )
+    ports.sort(key=lambda p: (p["_rank"], p["device"]))
+    for p in ports:
+        del p["_rank"]
+    return ports
 
 
 def _looks_like_header(parts: List[str]) -> bool:

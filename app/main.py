@@ -29,6 +29,7 @@ _clients: Set[WebSocket] = set()
 _loop: Optional[asyncio.AbstractEventLoop] = None
 _outbox: Optional[asyncio.Queue] = None
 _source = None
+_generation = 0
 
 
 def _broadcast_from_thread(message: dict) -> None:
@@ -51,22 +52,64 @@ async def _fanout() -> None:
                 _clients.discard(client)
 
 
-def _make_source():
-    if os.getenv("VOC_SIMULATE") == "1":
-        return SimulatedSource(
-            settings.field_names, collector.on_sample, collector.on_raw, collector.on_status
+def _stop_source() -> None:
+    global _source
+    if _source:
+        _source.stop()
+        _source.join(timeout=3)
+        _source = None
+
+
+def _guarded(generation: int):
+    """Callbacks that go quiet once their source has been superseded.
+
+    A stopping thread emits a final "stopped" status, which would otherwise
+    land after the replacement source has already reported its own state.
+    """
+
+    def wrap(fn):
+        def inner(*args):
+            if generation == _generation:
+                fn(*args)
+
+        return inner
+
+    return wrap
+
+
+def _start_source(mode: str, port: Optional[str] = None) -> None:
+    """Swap the live sample source. Safe to call while the server is running."""
+    global _source, _generation
+    _generation += 1
+    _stop_source()
+
+    # Never let a session straddle two sources; the data would be meaningless.
+    collector.stop_session()
+    collector.reset_stream()
+    collector.source_mode = mode
+
+    guard = _guarded(_generation)
+    on_sample = guard(collector.on_sample)
+    on_raw = guard(collector.on_raw)
+    on_status = guard(collector.on_status)
+
+    if mode == "simulate":
+        _source = SimulatedSource(settings.field_names, on_sample, on_raw, on_status)
+    else:
+        if port:
+            settings.serial_port = port
+        if not settings.serial_port:
+            on_status("error", "no serial port selected")
+            return
+        _source = SerialSource(
+            settings.serial_port,
+            settings.serial_baud,
+            settings.field_names,
+            on_sample,
+            on_raw,
+            on_status,
         )
-    if not settings.serial_port:
-        collector.on_status("error", "SERIAL_PORT is not set (or start with --simulate)")
-        return None
-    return SerialSource(
-        settings.serial_port,
-        settings.serial_baud,
-        settings.field_names,
-        collector.on_sample,
-        collector.on_raw,
-        collector.on_status,
-    )
+    _source.start()
 
 
 @asynccontextmanager
@@ -82,15 +125,12 @@ async def lifespan(app: FastAPI):
         log.warning("InfluxDB is not configured; data will only be saved to CSV")
 
     fanout = asyncio.create_task(_fanout())
-    _source = _make_source()
-    if _source:
-        _source.start()
+    _start_source("simulate" if os.getenv("VOC_SIMULATE") == "1" else "serial")
 
     yield
 
     fanout.cancel()
-    if _source:
-        _source.stop()
+    _stop_source()
     collector.stop_session()
     influx.stop()
 
@@ -109,6 +149,11 @@ class RecordBody(BaseModel):
     duration_s: Optional[float] = None
 
 
+class SourceBody(BaseModel):
+    mode: str  # "simulate" | "serial"
+    port: Optional[str] = None
+
+
 @app.get("/api/status")
 def get_status():
     return collector.status()
@@ -117,6 +162,15 @@ def get_status():
 @app.get("/api/ports")
 def get_ports() -> List[dict]:
     return list_ports()
+
+
+@app.post("/api/source")
+def post_source(body: SourceBody):
+    if body.mode not in ("simulate", "serial"):
+        raise HTTPException(status_code=400, detail="mode must be 'simulate' or 'serial'")
+    _start_source(body.mode, body.port)
+    log.info("source switched to %s%s", body.mode, f" ({body.port})" if body.port else "")
+    return collector.status()
 
 
 @app.post("/api/label")

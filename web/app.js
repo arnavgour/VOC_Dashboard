@@ -16,6 +16,7 @@ const COLORS = ["#4ea1ff", "#3ddc97", "#ffb347", "#ff6b9d", "#b47cff", "#f4e04d"
 const charts = {};
 const tiles = {};
 let recording = false;
+let switching = false;
 let knownFields = [];
 const rateWindow = [];
 
@@ -120,9 +121,27 @@ function pushSample(t, values) {
 
 function applyStatus(s) {
   const source = document.getElementById("pill-source");
-  source.textContent = `serial: ${s.source.state}${s.source.port ? " · " + s.source.port : ""}`;
-  source.className = "pill " + (["connected", "simulated"].includes(s.source.state) ? "good" : "bad");
-  if (s.source.error) source.title = s.source.error;
+  const silent = s.source.silent_for_s;
+  // An open port that sends nothing (a paired Bluetooth device, or a board
+  // that is not running the sketch) must not look like a healthy connection.
+  const stalled = s.source.state === "connected" && (silent === null || silent > 5);
+  if (stalled) {
+    source.textContent = `serial: no data from ${s.source.port}`;
+    source.className = "pill bad";
+    source.title = "Port opened but nothing is arriving — wrong port, or the sketch is not printing CSV.";
+  } else {
+    source.textContent = `serial: ${s.source.state}${s.source.port ? " · " + s.source.port : ""}`;
+    source.className = "pill " + (s.source.state === "connected" ? "good"
+      : s.source.state === "simulated" ? "warn" : "bad");
+    source.title = s.source.error || "";
+  }
+
+  if (!switching) {
+    const sim = s.source.mode === "simulate";
+    document.getElementById("sim-toggle").checked = sim;
+    document.getElementById("sim-text").textContent = sim ? "Simulation" : "Live sensor";
+    document.getElementById("port-select").disabled = sim;
+  }
 
   const influx = document.getElementById("pill-influx");
   if (!s.influx.enabled) {
@@ -139,9 +158,8 @@ function applyStatus(s) {
   }
 
   setRecording(s.recording, s.session);
-  if (s.item && !document.activeElement.matches("#item")) {
-    document.getElementById("item").value = s.item;
-  }
+  // Do not write s.item into the input — the user owns that field. Status
+  // polling used to reset it to the previous recording's label after blur.
   if (s.columns) ensureTiles(s.columns);
   if (s.raw_tail) {
     const raw = document.getElementById("raw");
@@ -181,6 +199,81 @@ async function refreshRecordings() {
   list.innerHTML = "";
   items.forEach((i) => list.appendChild(Object.assign(document.createElement("option"), { value: i })));
 }
+
+function clearCharts() {
+  for (const chart of Object.values(charts)) {
+    chart.data.datasets.forEach((ds) => (ds.data = []));
+    chart.update("none");
+  }
+  // Blank the tiles too, or the previous source's last reading sits there
+  // looking current.
+  Object.values(tiles).forEach((el) => (el.textContent = "–"));
+  document.getElementById("raw").textContent = "";
+  rateWindow.length = 0;
+  document.getElementById("pill-rate").textContent = "0.0 Hz";
+}
+
+async function loadPorts(selected) {
+  const select = document.getElementById("port-select");
+  const ports = await (await fetch("/api/ports")).json();
+  const current = selected || select.value;
+  select.innerHTML = "";
+  if (!ports.length) {
+    select.appendChild(new Option("no serial ports found", ""));
+  }
+  ports.forEach((p) => {
+    const label = p.likely ? `${p.device} — ${p.description || "USB"}` : `${p.device} (not USB)`;
+    select.appendChild(new Option(label, p.device));
+  });
+  const preferred = ports.find((p) => p.likely);
+  if (current && ports.some((p) => p.device === current)) select.value = current;
+  else if (preferred) select.value = preferred.device;
+}
+
+// Charts are cleared on every switch so simulated and real readings never
+// share a trace.
+async function setSource(mode, port) {
+  switching = true;
+  try {
+    const resp = await fetch("/api/source", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode, port: port || null }),
+    });
+    const status = await resp.json();
+    if (!resp.ok) throw new Error(status.detail || "could not switch source");
+    clearCharts();
+    applyStatus(status);
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    switching = false;
+  }
+}
+
+document.getElementById("sim-toggle").addEventListener("change", async (ev) => {
+  const sim = ev.target.checked;
+  document.getElementById("sim-text").textContent = sim ? "Simulation" : "Live sensor";
+  document.getElementById("port-select").disabled = sim;
+  if (sim) {
+    await setSource("simulate");
+    return;
+  }
+  await loadPorts();
+  const select = document.getElementById("port-select");
+  if (!select.value) {
+    alert("No serial ports found. Plug in the Wio Terminal over USB, then switch again.");
+    ev.target.checked = true;
+    document.getElementById("sim-text").textContent = "Simulation";
+    select.disabled = true;
+    return;
+  }
+  await setSource("serial", select.value);
+});
+
+document.getElementById("port-select").addEventListener("change", (ev) => {
+  if (!document.getElementById("sim-toggle").checked) setSource("serial", ev.target.value);
+});
 
 document.getElementById("btn-record").addEventListener("click", async () => {
   if (recording) {
@@ -222,5 +315,6 @@ function connect() {
 GROUPS.forEach((g) => (charts[g.canvas] = makeChart(g)));
 connect();
 refreshRecordings();
+fetch("/api/status").then((r) => r.json()).then((s) => loadPorts(s.source.port));
 setInterval(async () => applyStatus(await (await fetch("/api/status")).json()), 1000);
 setInterval(refreshRecordings, 15000);
