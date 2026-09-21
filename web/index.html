@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VOC Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <header>
+    <h1>VOC Dashboard</h1>
+    <div class="pills">
+      <span class="pill" id="pill-source">serial: …</span>
+      <span class="pill" id="pill-influx">influx: …</span>
+      <span class="pill" id="pill-rate">0.0 Hz</span>
+    </div>
+  </header>
+
+  <section class="panel">
+    <div class="row">
+      <label for="item">Item / smell being measured</label>
+      <input id="item" list="known-items" placeholder="e.g. coffee, petrol, rotten_banana, baseline_air" autocomplete="off">
+      <datalist id="known-items"></datalist>
+    </div>
+    <div class="row">
+      <label for="notes">Notes (optional)</label>
+      <input id="notes" placeholder="e.g. 5 cm from sample, lid open">
+    </div>
+    <div class="row">
+      <label for="duration">Auto-stop after</label>
+      <select id="duration">
+        <option value="">no limit</option>
+        <option value="30">30 s</option>
+        <option value="60" selected>60 s</option>
+        <option value="120">2 min</option>
+        <option value="300">5 min</option>
+      </select>
+      <button id="btn-record" class="primary">Start recording</button>
+      <span id="rec-state" class="rec-idle">idle — streaming only, nothing is being saved</span>
+    </div>
+  </section>
+
+  <section class="tiles" id="tiles"></section>
+
+  <section class="charts">
+    <div class="card"><canvas id="chart-env"></canvas></div>
+    <div class="card"><canvas id="chart-gas"></canvas></div>
+    <div class="card"><canvas id="chart-mics"></canvas></div>
+  </section>
+
+  <section class="panel split">
+    <div>
+      <h2>Saved recordings</h2>
+      <table id="recordings"><tbody></tbody></table>
+    </div>
+    <div>
+      <h2>Raw serial</h2>
+      <pre id="raw"></pre>
+    </div>
+  </section>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

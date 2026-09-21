@@ -1,0 +1,248 @@
+"""Ties a sample source, the label/session state, the CSV archive and InfluxDB
+together.
+
+Samples always stream to the dashboard. They are only archived to CSV and
+written to InfluxDB while a labelled recording session is active, so you can
+watch the sensors settle before committing data to a smell.
+"""
+
+import csv
+import logging
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional
+
+from .config import Settings
+from .influx import InfluxWriter, build_line
+
+log = logging.getLogger(__name__)
+
+SAFE_LABEL = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def slugify(label: str) -> str:
+    return SAFE_LABEL.sub("_", label.strip()).strip("_") or "_unknown"
+
+
+@dataclass
+class Session:
+    item: str
+    session_id: str
+    notes: str = ""
+    started_at: float = field(default_factory=time.time)
+    duration_s: Optional[float] = None
+    samples: int = 0
+    csv_path: Optional[str] = None
+
+    @property
+    def elapsed(self) -> float:
+        return time.time() - self.started_at
+
+    @property
+    def expired(self) -> bool:
+        return self.duration_s is not None and self.elapsed >= self.duration_s
+
+    def as_dict(self) -> dict:
+        return {
+            "item": self.item,
+            "session_id": self.session_id,
+            "notes": self.notes,
+            "started_at": self.started_at,
+            "elapsed_s": round(self.elapsed, 1),
+            "duration_s": self.duration_s,
+            "samples": self.samples,
+            "csv_path": self.csv_path,
+        }
+
+
+class Collector:
+    def __init__(self, settings: Settings, influx: InfluxWriter):
+        self.settings = settings
+        self.influx = influx
+        self.broadcast: Optional[Callable[[dict], None]] = None
+
+        self._lock = threading.Lock()
+        self.session: Optional[Session] = None
+        self.item: str = ""          # label staged for the next recording
+        self.notes: str = ""
+        self.columns: List[str] = list(settings.field_names)
+        self.last_sample: Optional[Dict[str, float]] = None
+        self.total_samples = 0
+        self.source_state = "starting"
+        self.source_error: Optional[str] = None
+        self.raw_tail: List[str] = []
+
+        self._csv_file = None
+        self._csv_writer: Optional[csv.writer] = None
+
+    # -- label & session control ------------------------------------------
+    def set_label(self, item: str, notes: Optional[str] = None) -> None:
+        with self._lock:
+            self.item = item.strip()
+            if notes is not None:
+                self.notes = notes.strip()
+            # Relabelling mid-recording would mix two smells in one session.
+            if self.session:
+                self.session.item = self.item
+                if notes is not None:
+                    self.session.notes = self.notes
+
+    def start_session(
+        self, item: Optional[str] = None, notes: Optional[str] = None,
+        duration_s: Optional[float] = None,
+    ) -> Session:
+        label = (item or self.item).strip()
+        if not label:
+            raise ValueError("an item/smell label is required before recording")
+
+        self.stop_session()
+        with self._lock:
+            self.item = label
+            if notes is not None:
+                self.notes = notes.strip()
+            session = Session(
+                item=label,
+                session_id=time.strftime("%Y%m%d-%H%M%S"),
+                notes=self.notes,
+                duration_s=duration_s,
+            )
+            self._open_csv(session)
+            self.session = session
+            return session
+
+    def stop_session(self) -> Optional[Session]:
+        with self._lock:
+            session = self.session
+            self.session = None
+            self._close_csv()
+            return session
+
+    # -- sample ingestion --------------------------------------------------
+    def on_sample(self, sample: Dict[str, float]) -> None:
+        timestamp_ns = time.time_ns()
+        tags: Optional[Dict[str, str]] = None
+
+        with self._lock:
+            self.total_samples += 1
+            self.last_sample = sample
+            if list(sample.keys()) != self.columns:
+                self.columns = list(sample.keys())
+
+            if self.session and self.session.expired:
+                self.session = None
+                self._close_csv()
+
+            session = self.session
+            if session:
+                session.samples += 1
+                self._write_csv_row(timestamp_ns, session, sample)
+                tags = {"item": session.item, "session": session.session_id}
+
+        if tags:
+            try:
+                self.influx.enqueue(
+                    build_line(
+                        self.settings.influx_measurement,
+                        tags,
+                        sample,
+                        self.settings.int_fields,
+                        timestamp_ns,
+                        self.settings.influx_precision,
+                    )
+                )
+            except ValueError as exc:
+                log.warning("skipping sample: %s", exc)
+
+        if self.broadcast:
+            self.broadcast(
+                {
+                    "type": "sample",
+                    "t": timestamp_ns / 1e9,
+                    "values": sample,
+                    "recording": tags is not None,
+                    "item": tags["item"] if tags else None,
+                }
+            )
+
+    def on_raw(self, line: str) -> None:
+        with self._lock:
+            self.raw_tail.append(line)
+            del self.raw_tail[:-50]
+
+    def on_status(self, state: str, error: Optional[str]) -> None:
+        with self._lock:
+            self.source_state = state
+            self.source_error = error
+        if self.broadcast:
+            self.broadcast({"type": "status", "state": state, "error": error})
+
+    # -- CSV archive -------------------------------------------------------
+    def _open_csv(self, session: Session) -> None:
+        os.makedirs(self.settings.data_dir, exist_ok=True)
+        filename = f"{slugify(session.item)}.{session.session_id}.csv"
+        path = os.path.join(self.settings.data_dir, filename)
+        try:
+            self._csv_file = open(path, "w", newline="", encoding="utf-8")
+        except OSError as exc:
+            log.error("could not open %s: %s", path, exc)
+            self._csv_file = None
+            return
+        self._csv_writer = csv.writer(self._csv_file)
+        self._csv_writer.writerow(["timestamp_ns", "item", "session"] + self.columns)
+        session.csv_path = path
+
+    def _write_csv_row(self, timestamp_ns: int, session: Session, sample: Dict) -> None:
+        if not self._csv_writer:
+            return
+        row = [timestamp_ns, session.item, session.session_id]
+        row += [sample.get(col, "") for col in self.columns]
+        self._csv_writer.writerow(row)
+        self._csv_file.flush()
+
+    def _close_csv(self) -> None:
+        if self._csv_file:
+            self._csv_file.close()
+        self._csv_file = None
+        self._csv_writer = None
+
+    # -- introspection -----------------------------------------------------
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "source": {"state": self.source_state, "error": self.source_error,
+                           "port": self.settings.serial_port},
+                "columns": self.columns,
+                "item": self.item,
+                "notes": self.notes,
+                "total_samples": self.total_samples,
+                "last_sample": self.last_sample,
+                "recording": self.session is not None,
+                "session": self.session.as_dict() if self.session else None,
+                "influx": self.influx.status(),
+                "measurement": self.settings.influx_measurement,
+                "int_fields": self.settings.int_fields,
+                "raw_tail": self.raw_tail[-15:],
+            }
+
+    def list_recordings(self) -> List[dict]:
+        directory = self.settings.data_dir
+        if not os.path.isdir(directory):
+            return []
+        out = []
+        for name in sorted(os.listdir(directory), reverse=True):
+            if not name.endswith(".csv"):
+                continue
+            path = os.path.join(directory, name)
+            stat = os.stat(path)
+            out.append(
+                {
+                    "file": name,
+                    "item": name.split(".")[0],
+                    "size": stat.st_size,
+                    "modified": stat.st_mtime,
+                }
+            )
+        return out
