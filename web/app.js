@@ -177,6 +177,7 @@ function setRecording(on, session) {
   btn.textContent = on ? "Stop recording" : "Start recording";
   btn.className = on ? "recording" : "primary";
   dot.className = on ? "dot live" : "dot idle";
+  document.querySelector('.tab[data-tab="capture"]')?.classList.toggle("rec-mark", on);
   if (on && session) {
     const limit = session.duration_s ? ` / ${session.duration_s}s` : "";
     state.textContent = `Recording “${session.item}” — ${session.samples} samples, ${session.elapsed_s}s${limit}`;
@@ -431,7 +432,29 @@ function connect() {
   setInterval(() => ws.readyState === WebSocket.OPEN && ws.send("ping"), 20000);
 }
 
+function showTab(name) {
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === name);
+  });
+  document.querySelectorAll(".tab-page").forEach((page) => {
+    const on = page.id === `tab-${name}`;
+    page.classList.toggle("active", on);
+    page.hidden = !on;
+  });
+  if (name === "live") {
+    Object.values(charts).forEach((chart) => chart.resize());
+  }
+  if (name === "dataset") refreshRecordings();
+  history.replaceState(null, "", `#${name}`);
+}
+
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.addEventListener("click", () => showTab(btn.dataset.tab));
+});
+
 GROUPS.forEach((g) => (charts[g.canvas] = makeChart(g)));
+const initialTab = (location.hash || "#capture").slice(1);
+showTab(["capture", "live", "classify", "dataset"].includes(initialTab) ? initialTab : "capture");
 connect();
 refreshRecordings();
 fetch("/api/status").then((r) => r.json()).then((s) => {
