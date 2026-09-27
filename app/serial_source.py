@@ -140,12 +140,14 @@ class SimulatedSource(threading.Thread):
         on_raw: RawCallback,
         on_status: StatusCallback,
         rate_hz: float = 2.0,
+        label_fn: Optional[Callable[[], str]] = None,
     ):
         super().__init__(name="sim-source", daemon=True)
         self.columns = list(columns)
         self.on_sample = on_sample
         self.on_raw = on_raw
         self.on_status = on_status
+        self.label_fn = label_fn
         self.period = 1.0 / rate_hz
         self._stop = threading.Event()
 
@@ -160,12 +162,17 @@ class SimulatedSource(threading.Thread):
         }
         t = 0.0
         while not self._stop.is_set():
+            # Shift the gas signature when a label is staged so simulated
+            # classes are actually separable (otherwise RF just memorizes noise).
+            label = self.label_fn() if self.label_fn else ""
+            seed = sum(ord(ch) for ch in label) if label else 0
             sample = {}
             for i, name in enumerate(self.columns):
                 base = baselines.get(name, 1.0)
+                shift = ((seed * (i + 3)) % 17 - 8) / 80.0 * base if label else 0.0
                 drift = math.sin(t / 7.0 + i) * base * 0.02
                 noise = random.uniform(-base * 0.01, base * 0.01)
-                sample[name] = round(base + drift + noise, 2)
+                sample[name] = round(base + shift + drift + noise, 2)
             self.on_raw(",".join(f"{sample[c]}" for c in self.columns))
             self.on_sample(sample)
             t += self.period

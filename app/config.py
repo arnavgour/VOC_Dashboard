@@ -36,6 +36,7 @@ class Settings:
     data_dir: str = os.getenv("DATA_DIR", "./data")
     batch_size: int = int(os.getenv("BATCH_SIZE", "100"))
     flush_interval_s: float = float(os.getenv("FLUSH_INTERVAL_S", "2.0"))
+    train_lookback: str = os.getenv("TRAIN_LOOKBACK", "30d")
 
     host: str = os.getenv("HOST", "127.0.0.1")
     port: int = int(os.getenv("PORT", "8000"))

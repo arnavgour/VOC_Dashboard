@@ -79,6 +79,8 @@ class Collector:
 
         self._csv_file = None
         self._csv_writer: Optional[csv.writer] = None
+        self.predict_fn: Optional[Callable[[Dict[str, float]], Optional[dict]]] = None
+        self.on_session_end: Optional[Callable[[Session], None]] = None
 
     # -- label & session control ------------------------------------------
     def set_label(self, item: str, notes: Optional[str] = None) -> None:
@@ -119,13 +121,18 @@ class Collector:
         with self._lock:
             session = self.session
             self.session = None
+            self.item = ""
+            self.notes = ""
             self._close_csv()
-            return session
+        if session and self.on_session_end:
+            self.on_session_end(session)
+        return session
 
     # -- sample ingestion --------------------------------------------------
     def on_sample(self, sample: Dict[str, float]) -> None:
         timestamp_ns = time.time_ns()
         tags: Optional[Dict[str, str]] = None
+        expired = False
 
         with self._lock:
             self.total_samples += 1
@@ -133,11 +140,12 @@ class Collector:
             self.last_sample_at = timestamp_ns / 1e9
             if list(sample.keys()) != self.columns:
                 self.columns = list(sample.keys())
+            expired = bool(self.session and self.session.expired)
 
-            if self.session and self.session.expired:
-                self.session = None
-                self._close_csv()
+        if expired:
+            self.stop_session()
 
+        with self._lock:
             session = self.session
             if session:
                 session.samples += 1
@@ -159,6 +167,8 @@ class Collector:
             except ValueError as exc:
                 log.warning("skipping sample: %s", exc)
 
+        prediction = self.predict_fn(sample) if self.predict_fn else None
+
         if self.broadcast:
             self.broadcast(
                 {
@@ -167,6 +177,7 @@ class Collector:
                     "values": sample,
                     "recording": tags is not None,
                     "item": tags["item"] if tags else None,
+                    "prediction": prediction,
                 }
             )
 
@@ -255,12 +266,80 @@ class Collector:
                 continue
             path = os.path.join(directory, name)
             stat = os.stat(path)
+            item, session_id, samples = self._inspect_csv(path, name)
             out.append(
                 {
                     "file": name,
-                    "item": name.split(".")[0],
+                    "item": item,
+                    "session": session_id,
+                    "samples": samples,
                     "size": stat.st_size,
                     "modified": stat.st_mtime,
                 }
             )
         return out
+
+    def dataset_summary(self) -> dict:
+        recordings = self.list_recordings()
+        classes: Dict[str, dict] = {}
+        for row in recordings:
+            bucket = classes.setdefault(
+                row["item"],
+                {"item": row["item"], "recordings": 0, "samples": 0, "last_modified": 0.0},
+            )
+            bucket["recordings"] += 1
+            bucket["samples"] += row["samples"]
+            bucket["last_modified"] = max(bucket["last_modified"], row["modified"])
+        return {
+            "recordings": recordings,
+            "classes": sorted(classes.values(), key=lambda c: c["samples"], reverse=True),
+            "total_recordings": len(recordings),
+            "total_samples": sum(r["samples"] for r in recordings),
+        }
+
+    def preview_recording(self, filename: str, limit: int = 200) -> dict:
+        safe = os.path.basename(filename)
+        if safe != filename or not safe.endswith(".csv"):
+            raise ValueError("invalid recording name")
+        path = os.path.join(self.settings.data_dir, safe)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(safe)
+        with open(path, newline="", encoding="utf-8") as handle:
+            reader = csv.reader(handle)
+            try:
+                header = next(reader)
+            except StopIteration:
+                return {"file": safe, "columns": [], "rows": [], "total": 0}
+            rows = []
+            total = 0
+            for row in reader:
+                total += 1
+                if len(rows) < limit:
+                    rows.append(row)
+        return {"file": safe, "columns": header, "rows": rows, "total": total, "limit": limit}
+
+    def recording_path(self, filename: str) -> str:
+        safe = os.path.basename(filename)
+        if safe != filename or not safe.endswith(".csv"):
+            raise ValueError("invalid recording name")
+        path = os.path.join(self.settings.data_dir, safe)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(safe)
+        return path
+
+    @staticmethod
+    def _inspect_csv(path: str, name: str) -> tuple:
+        item = name.split(".")[0]
+        session_id = name.split(".")[1] if name.count(".") >= 2 else ""
+        samples = 0
+        try:
+            with open(path, newline="", encoding="utf-8") as handle:
+                reader = csv.DictReader(handle)
+                for row in reader:
+                    samples += 1
+                    if samples == 1:
+                        item = (row.get("item") or item).strip() or item
+                        session_id = (row.get("session") or session_id).strip() or session_id
+        except OSError:
+            pass
+        return item, session_id, samples

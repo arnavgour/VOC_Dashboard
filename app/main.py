@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .classifier import SmellClassifier
 from .collector import Collector
 from .config import settings
 from .influx import InfluxWriter
@@ -23,7 +24,9 @@ log = logging.getLogger("voc")
 WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 
 influx = InfluxWriter(settings)
+classifier = SmellClassifier(settings)
 collector = Collector(settings, influx)
+collector.predict_fn = classifier.predict
 
 _clients: Set[WebSocket] = set()
 _loop: Optional[asyncio.AbstractEventLoop] = None
@@ -94,7 +97,17 @@ def _start_source(mode: str, port: Optional[str] = None) -> None:
     on_status = guard(collector.on_status)
 
     if mode == "simulate":
-        _source = SimulatedSource(settings.field_names, on_sample, on_raw, on_status)
+        def _current_label() -> str:
+            session = collector.session
+            return session.item if session else collector.item
+
+        _source = SimulatedSource(
+            settings.field_names,
+            on_sample,
+            on_raw,
+            on_status,
+            label_fn=_current_label,
+        )
     else:
         if port:
             settings.serial_port = port
@@ -119,10 +132,21 @@ async def lifespan(app: FastAPI):
     _outbox = asyncio.Queue(maxsize=2000)
     collector.broadcast = _broadcast_from_thread
 
+    def _on_session_end(session) -> None:
+        _broadcast_from_thread(
+            {"type": "session", "session": None, "recording": False, "stopped": session.as_dict()}
+        )
+        if session.samples > 0:
+            classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
+
+    collector.on_session_end = _on_session_end
+
     os.makedirs(settings.data_dir, exist_ok=True)
     influx.start()
     if not influx.enabled:
         log.warning("InfluxDB is not configured; data will only be saved to CSV")
+    if not classifier.ready:
+        classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
 
     fanout = asyncio.create_task(_fanout())
     _start_source("simulate" if os.getenv("VOC_SIMULATE") == "1" else "serial")
@@ -156,7 +180,9 @@ class SourceBody(BaseModel):
 
 @app.get("/api/status")
 def get_status():
-    return collector.status()
+    payload = collector.status()
+    payload["model"] = classifier.status()
+    return payload
 
 
 @app.get("/api/ports")
@@ -193,13 +219,45 @@ def post_record_start(body: RecordBody):
 @app.post("/api/record/stop")
 def post_record_stop():
     session = collector.stop_session()
-    _broadcast_from_thread({"type": "session", "session": None, "recording": False})
     return session.as_dict() if session else {"stopped": False}
 
 
 @app.get("/api/recordings")
 def get_recordings():
-    return collector.list_recordings()
+    return collector.dataset_summary()
+
+
+@app.get("/api/recordings/{filename}")
+def get_recording_preview(filename: str, limit: int = 200):
+    try:
+        return collector.preview_recording(filename, limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="recording not found")
+
+
+@app.get("/api/recordings/{filename}/download")
+def download_recording(filename: str):
+    try:
+        path = collector.recording_path(filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="recording not found")
+    return FileResponse(path, filename=filename, media_type="text/csv")
+
+
+@app.get("/api/model")
+def get_model():
+    return classifier.status()
+
+
+@app.post("/api/model/train")
+def post_model_train():
+    status = classifier.train()
+    _broadcast_from_thread({"type": "model", "model": status})
+    return status
 
 
 @app.websocket("/ws")

@@ -4,68 +4,137 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VOC Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
 <body>
-  <header>
-    <h1>VOC Dashboard</h1>
-    <div class="pills">
-      <label class="toggle" title="Off = read the real Wio Terminal over USB serial">
-        <input type="checkbox" id="sim-toggle">
-        <span class="track"><span class="knob"></span></span>
-        <span id="sim-text">Simulation</span>
-      </label>
-      <select id="port-select" title="Serial port"></select>
-      <span class="pill" id="pill-source">serial: …</span>
-      <span class="pill" id="pill-influx">influx: …</span>
-      <span class="pill" id="pill-rate">0.0 Hz</span>
-    </div>
-  </header>
+  <div class="app">
+    <header class="top">
+      <div class="brand">
+        <span class="mark"></span>
+        <div>
+          <h1>VOC Lab</h1>
+          <p>Label · collect · classify smells in real time</p>
+        </div>
+      </div>
+      <div class="pills">
+        <label class="toggle" title="Off = read the real Wio Terminal over USB serial">
+          <input type="checkbox" id="sim-toggle">
+          <span class="track"><span class="knob"></span></span>
+          <span id="sim-text">Simulation</span>
+        </label>
+        <select id="port-select" title="Serial port"></select>
+        <span class="pill" id="pill-source">serial: …</span>
+        <span class="pill" id="pill-influx">influx: …</span>
+        <span class="pill" id="pill-model">model: …</span>
+        <span class="pill" id="pill-rate">0.0 Hz</span>
+      </div>
+    </header>
 
-  <section class="panel">
-    <div class="row">
-      <label for="item">Item / smell being measured</label>
-      <input id="item" list="known-items" placeholder="e.g. coffee, petrol, rotten_banana, baseline_air" autocomplete="off">
-      <datalist id="known-items"></datalist>
-    </div>
-    <div class="row">
-      <label for="notes">Notes (optional)</label>
-      <input id="notes" placeholder="e.g. 5 cm from sample, lid open">
-    </div>
-    <div class="row">
-      <label for="duration">Auto-stop after</label>
-      <select id="duration">
-        <option value="">no limit</option>
-        <option value="30">30 s</option>
-        <option value="60" selected>60 s</option>
-        <option value="120">2 min</option>
-        <option value="300">5 min</option>
-      </select>
-      <button id="btn-record" class="primary">Start recording</button>
-      <span id="rec-state" class="rec-idle">idle — streaming only, nothing is being saved</span>
-    </div>
-  </section>
+    <section class="hero">
+      <article class="panel capture">
+        <div class="panel-head">
+          <h2>Capture</h2>
+          <span id="rec-dot" class="dot idle"></span>
+        </div>
+        <label class="field">
+          <span>Item / smell</span>
+          <input id="item" list="known-items" placeholder="e.g. Arnav's Mouth Smell, coffee, baseline air" autocomplete="off">
+          <datalist id="known-items"></datalist>
+        </label>
+        <label class="field">
+          <span>Notes</span>
+          <input id="notes" placeholder="distance, lid open, room conditions…">
+        </label>
+        <div class="capture-row">
+          <label class="field compact">
+            <span>Auto-stop</span>
+            <select id="duration">
+              <option value="">no limit</option>
+              <option value="30">30 s</option>
+              <option value="60" selected>60 s</option>
+              <option value="120">2 min</option>
+              <option value="300">5 min</option>
+            </select>
+          </label>
+          <button id="btn-record" class="primary">Start recording</button>
+        </div>
+        <p id="rec-state" class="rec-idle">Idle — sensors stream, nothing is saved until you record.</p>
+      </article>
 
-  <section class="tiles" id="tiles"></section>
+      <article class="panel predict">
+        <div class="panel-head">
+          <h2>Live classification</h2>
+          <button id="btn-train" class="ghost">Retrain</button>
+        </div>
+        <div id="pred-empty" class="pred-empty">
+          Record at least two different smells. When you stop a session the model retrains automatically.
+        </div>
+        <div id="pred-live" class="pred-live hidden">
+          <div class="pred-label" id="pred-item">—</div>
+          <div class="pred-conf" id="pred-conf">Waiting for a trained model</div>
+          <div class="meter"><span id="pred-bar"></span></div>
+          <ul id="pred-ranks" class="ranks"></ul>
+        </div>
+        <dl class="model-meta" id="model-meta"></dl>
+      </article>
+    </section>
 
-  <section class="charts">
-    <div class="card"><canvas id="chart-env"></canvas></div>
-    <div class="card"><canvas id="chart-gas"></canvas></div>
-    <div class="card"><canvas id="chart-mics"></canvas></div>
-  </section>
+    <section class="tiles" id="tiles"></section>
 
-  <section class="panel split">
-    <div>
-      <h2>Saved recordings</h2>
-      <table id="recordings"><tbody></tbody></table>
-    </div>
-    <div>
+    <section class="charts">
+      <div class="card"><canvas id="chart-env"></canvas></div>
+      <div class="card"><canvas id="chart-gas"></canvas></div>
+      <div class="card"><canvas id="chart-mics"></canvas></div>
+    </section>
+
+    <section class="panel library">
+      <div class="panel-head">
+        <div>
+          <h2>Saved dataset</h2>
+          <p id="library-summary">No recordings yet</p>
+        </div>
+      </div>
+      <div id="class-chips" class="chips"></div>
+      <div class="library-grid">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Item</th>
+                <th>Session</th>
+                <th>Samples</th>
+                <th>Size</th>
+                <th>Saved</th>
+              </tr>
+            </thead>
+            <tbody id="recordings"></tbody>
+          </table>
+        </div>
+        <div class="preview">
+          <div class="preview-head">
+            <h3 id="preview-title">Select a recording</h3>
+            <a id="preview-download" class="ghost hidden" href="#">Download CSV</a>
+          </div>
+          <div class="table-wrap tall">
+            <table>
+              <thead id="preview-head"></thead>
+              <tbody id="preview-body"></tbody>
+            </table>
+          </div>
+          <p id="preview-note" class="hint">Click a row to inspect every labelled sample.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel raw-panel">
       <h2>Raw serial</h2>
       <pre id="raw"></pre>
-    </div>
-  </section>
-
+    </section>
+  </div>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -11,14 +11,21 @@ const UNITS = {
   voc1: "raw", voc2: "", no2: "ppm", eth: "ppm", co: "ppm",
 };
 
-const COLORS = ["#4ea1ff", "#3ddc97", "#ffb347", "#ff6b9d", "#b47cff", "#f4e04d"];
+const COLORS = ["#3ee0c3", "#6ea8ff", "#ffb347", "#ff6b9d", "#b47cff", "#f4e04d"];
 
 const charts = {};
 const tiles = {};
 let recording = false;
 let switching = false;
 let knownFields = [];
+let selectedFile = null;
 const rateWindow = [];
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
 
 function makeChart(group) {
   const ctx = document.getElementById(group.canvas);
@@ -43,16 +50,14 @@ function makeChart(group) {
       animation: false,
       interaction: { mode: "index", intersect: false },
       plugins: {
-        title: { display: true, text: group.title, color: "#8b95a5", align: "start" },
-        legend: { labels: { color: "#8b95a5", boxWidth: 10, font: { size: 11 } } },
+        title: { display: true, text: group.title, color: "#8aa0ad", align: "start" },
+        legend: { labels: { color: "#8aa0ad", boxWidth: 10, font: { size: 11 } } },
       },
       scales: buildScales(group.fields),
     },
   });
 }
 
-// Each field gets its own hidden axis so wildly different ranges (kPa vs raw
-// VOC counts) stay readable on one chart.
 function buildScales(fields) {
   const scales = {
     x: {
@@ -62,7 +67,7 @@ function buildScales(fields) {
         maxTicksLimit: 6,
         callback: (v) => new Date(v * 1000).toLocaleTimeString([], { minute: "2-digit", second: "2-digit" }),
       },
-      grid: { color: "#1e242c" },
+      grid: { color: "rgba(140,180,200,0.08)" },
     },
   };
   fields.forEach((f, i) => {
@@ -71,7 +76,7 @@ function buildScales(fields) {
       position: i === 0 ? "left" : "right",
       display: i === 0,
       ticks: { color: "#5c6675", maxTicksLimit: 5 },
-      grid: { color: "#1e242c", drawOnChartArea: i === 0 },
+      grid: { color: "rgba(140,180,200,0.08)", drawOnChartArea: i === 0 },
     };
   });
   return scales;
@@ -85,19 +90,17 @@ function ensureTiles(fields) {
   fields.forEach((f) => {
     const el = document.createElement("div");
     el.className = "tile";
-    el.innerHTML = `<div class="name">${f}${UNITS[f] ? " · " + UNITS[f] : ""}</div><div class="value">–</div>`;
+    el.innerHTML = `<div class="name">${esc(f)}${UNITS[f] ? " · " + UNITS[f] : ""}</div><div class="value">–</div>`;
     container.appendChild(el);
     tiles[f] = el.querySelector(".value");
   });
 }
 
-function pushSample(t, values) {
+function pushSample(t, values, prediction) {
   ensureTiles(Object.keys(values));
-
   for (const [name, value] of Object.entries(values)) {
     if (tiles[name]) tiles[name].textContent = value;
   }
-
   for (const group of GROUPS) {
     const chart = charts[group.canvas];
     let touched = false;
@@ -110,20 +113,18 @@ function pushSample(t, values) {
     });
     if (touched) chart.update("none");
   }
-
   rateWindow.push(t);
   while (rateWindow.length && t - rateWindow[0] > 5) rateWindow.shift();
   const hz = rateWindow.length > 1
     ? (rateWindow.length - 1) / (rateWindow[rateWindow.length - 1] - rateWindow[0])
     : 0;
   document.getElementById("pill-rate").textContent = hz.toFixed(1) + " Hz";
+  if (prediction) renderPrediction(prediction);
 }
 
 function applyStatus(s) {
   const source = document.getElementById("pill-source");
   const silent = s.source.silent_for_s;
-  // An open port that sends nothing (a paired Bluetooth device, or a board
-  // that is not running the sketch) must not look like a healthy connection.
   const stalled = s.source.state === "connected" && (silent === null || silent > 5);
   if (stalled) {
     source.textContent = `serial: no data from ${s.source.port}`;
@@ -158,46 +159,161 @@ function applyStatus(s) {
   }
 
   setRecording(s.recording, s.session);
-  // Do not write s.item into the input — the user owns that field. Status
-  // polling used to reset it to the previous recording's label after blur.
   if (s.columns) ensureTiles(s.columns);
   if (s.raw_tail) {
     const raw = document.getElementById("raw");
     raw.textContent = s.raw_tail.join("\n");
     raw.scrollTop = raw.scrollHeight;
   }
+  if (s.model) renderModel(s.model);
 }
 
 function setRecording(on, session) {
+  const wasRecording = recording;
   recording = on;
   const btn = document.getElementById("btn-record");
   const state = document.getElementById("rec-state");
+  const dot = document.getElementById("rec-dot");
   btn.textContent = on ? "Stop recording" : "Start recording";
   btn.className = on ? "recording" : "primary";
+  dot.className = on ? "dot live" : "dot idle";
   if (on && session) {
     const limit = session.duration_s ? ` / ${session.duration_s}s` : "";
-    state.textContent = `● recording "${session.item}" — ${session.samples} samples, ${session.elapsed_s}s${limit}`;
+    state.textContent = `Recording “${session.item}” — ${session.samples} samples, ${session.elapsed_s}s${limit}`;
     state.className = "rec-live";
   } else {
-    state.textContent = "idle — streaming only, nothing is being saved";
+    state.textContent = "Idle — sensors stream, nothing is saved until you record.";
     state.className = "rec-idle";
+  }
+  if (wasRecording && !on) {
+    document.getElementById("item").value = "";
+    document.getElementById("notes").value = "";
+    refreshRecordings();
   }
 }
 
+function renderPrediction(pred) {
+  document.getElementById("pred-empty").classList.add("hidden");
+  document.getElementById("pred-live").classList.remove("hidden");
+  document.getElementById("pred-item").textContent = pred.item;
+  document.getElementById("pred-conf").textContent = `Confidence ${pred.confidence.toFixed(1)}%`;
+  document.getElementById("pred-bar").style.width = `${Math.min(100, pred.confidence)}%`;
+  const ranks = document.getElementById("pred-ranks");
+  ranks.innerHTML = "";
+  (pred.ranking || []).slice(0, 4).forEach((row) => {
+    const li = document.createElement("li");
+    li.innerHTML = `<span>${esc(row.item)}</span><span class="pct">${row.confidence.toFixed(1)}%</span>`;
+    ranks.appendChild(li);
+  });
+}
+
+function renderModel(model) {
+  const pill = document.getElementById("pill-model");
+  const empty = document.getElementById("pred-empty");
+  const live = document.getElementById("pred-live");
+  const meta = document.getElementById("model-meta");
+
+  if (model.training) {
+    pill.textContent = "model: training…";
+    pill.className = "pill warn";
+  } else if (model.ready) {
+    const acc = model.metrics && model.metrics.accuracy != null
+      ? ` · ${(model.metrics.accuracy * 100).toFixed(0)}%`
+      : "";
+    pill.textContent = `model: ready${acc}`;
+    pill.className = "pill good";
+  } else {
+    pill.textContent = "model: not ready";
+    pill.className = "pill bad";
+    pill.title = model.last_error || "";
+  }
+
+  if (!model.ready) {
+    empty.classList.remove("hidden");
+    live.classList.add("hidden");
+    empty.textContent = model.last_error
+      || "Record at least two different smells. When you stop a session the model retrains automatically.";
+  } else if (model.last_prediction) {
+    renderPrediction(model.last_prediction);
+  } else {
+    empty.classList.add("hidden");
+    live.classList.remove("hidden");
+    document.getElementById("pred-item").textContent = "Listening…";
+    document.getElementById("pred-conf").textContent = "Model is ready — waiting for the next sample";
+  }
+
+  const m = model.metrics || {};
+  const classes = m.classes ? Object.keys(m.classes).length : 0;
+  meta.innerHTML = `
+    <div><dt>Samples</dt><dd>${m.samples ?? 0}</dd></div>
+    <div><dt>Classes</dt><dd>${classes}</dd></div>
+    <div><dt>Accuracy</dt><dd>${m.accuracy != null ? (m.accuracy * 100).toFixed(1) + "%" : "—"}</dd></div>
+  `;
+}
+
 async function refreshRecordings() {
-  const rows = await (await fetch("/api/recordings")).json();
-  const body = document.querySelector("#recordings tbody");
+  const data = await (await fetch("/api/recordings")).json();
+  const rows = data.recordings || data;
+  const body = document.getElementById("recordings");
   body.innerHTML = "";
   const items = new Set();
-  rows.slice(0, 12).forEach((r) => {
+  rows.forEach((r) => {
     items.add(r.item);
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td>${r.item}</td><td>${r.file}</td><td>${(r.size / 1024).toFixed(1)} kB</td>`;
+    tr.dataset.file = r.file;
+    if (r.file === selectedFile) tr.classList.add("active");
+    tr.innerHTML = `
+      <td>${esc(r.item)}</td>
+      <td>${esc(r.session || "—")}</td>
+      <td>${r.samples ?? "—"}</td>
+      <td>${((r.size || 0) / 1024).toFixed(1)} kB</td>
+      <td>${r.modified ? new Date(r.modified * 1000).toLocaleString() : "—"}</td>
+    `;
+    tr.addEventListener("click", () => showPreview(r.file, r.item));
     body.appendChild(tr);
   });
+
   const list = document.getElementById("known-items");
   list.innerHTML = "";
   items.forEach((i) => list.appendChild(Object.assign(document.createElement("option"), { value: i })));
+
+  const summary = document.getElementById("library-summary");
+  summary.textContent = rows.length
+    ? `${data.total_recordings || rows.length} recordings · ${data.total_samples || 0} labelled samples`
+    : "No recordings yet";
+
+  const chips = document.getElementById("class-chips");
+  chips.innerHTML = "";
+  (data.classes || []).forEach((c) => {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.innerHTML = `${esc(c.item)} <strong>${c.samples}</strong> · ${c.recordings} run${c.recordings === 1 ? "" : "s"}`;
+    chips.appendChild(chip);
+  });
+}
+
+async function showPreview(filename, item) {
+  selectedFile = filename;
+  document.querySelectorAll("#recordings tr").forEach((tr) => {
+    tr.classList.toggle("active", tr.dataset.file === filename);
+  });
+  const preview = await (await fetch(`/api/recordings/${encodeURIComponent(filename)}`)).json();
+  document.getElementById("preview-title").textContent = `${item} · ${preview.total} rows`;
+  const link = document.getElementById("preview-download");
+  link.href = `/api/recordings/${encodeURIComponent(filename)}/download`;
+  link.classList.remove("hidden");
+  document.getElementById("preview-note").textContent =
+    preview.total > preview.limit ? `Showing first ${preview.limit} of ${preview.total} samples.` : `${preview.total} samples in this session.`;
+
+  const head = document.getElementById("preview-head");
+  head.innerHTML = `<tr>${(preview.columns || []).map((c) => `<th>${esc(c)}</th>`).join("")}</tr>`;
+  const body = document.getElementById("preview-body");
+  body.innerHTML = "";
+  (preview.rows || []).forEach((row) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = row.map((cell) => `<td>${esc(cell)}</td>`).join("");
+    body.appendChild(tr);
+  });
 }
 
 function clearCharts() {
@@ -205,8 +321,6 @@ function clearCharts() {
     chart.data.datasets.forEach((ds) => (ds.data = []));
     chart.update("none");
   }
-  // Blank the tiles too, or the previous source's last reading sits there
-  // looking current.
   Object.values(tiles).forEach((el) => (el.textContent = "–"));
   document.getElementById("raw").textContent = "";
   rateWindow.length = 0;
@@ -218,9 +332,7 @@ async function loadPorts(selected) {
   const ports = await (await fetch("/api/ports")).json();
   const current = selected || select.value;
   select.innerHTML = "";
-  if (!ports.length) {
-    select.appendChild(new Option("no serial ports found", ""));
-  }
+  if (!ports.length) select.appendChild(new Option("no serial ports found", ""));
   ports.forEach((p) => {
     const label = p.likely ? `${p.device} — ${p.description || "USB"}` : `${p.device} (not USB)`;
     select.appendChild(new Option(label, p.device));
@@ -230,8 +342,6 @@ async function loadPorts(selected) {
   else if (preferred) select.value = preferred.device;
 }
 
-// Charts are cleared on every switch so simulated and real readings never
-// share a trace.
 async function setSource(mode, port) {
   switching = true;
   try {
@@ -276,9 +386,9 @@ document.getElementById("port-select").addEventListener("change", (ev) => {
 });
 
 document.getElementById("btn-record").addEventListener("click", async () => {
-  if (recording) {
+  const live = recording || document.getElementById("btn-record").classList.contains("recording");
+  if (live) {
     await fetch("/api/record/stop", { method: "POST" });
-    refreshRecordings();
     return;
   }
   const item = document.getElementById("item").value.trim();
@@ -300,13 +410,21 @@ document.getElementById("btn-record").addEventListener("click", async () => {
   if (!resp.ok) alert((await resp.json()).detail);
 });
 
+document.getElementById("btn-train").addEventListener("click", async () => {
+  document.getElementById("pill-model").textContent = "model: training…";
+  const status = await (await fetch("/api/model/train", { method: "POST" })).json();
+  renderModel(status);
+});
+
 function connect() {
-  const ws = new WebSocket(`ws://${location.host}/ws`);
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/ws`);
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
-    if (msg.type === "sample") pushSample(msg.t, msg.values);
+    if (msg.type === "sample") pushSample(msg.t, msg.values, msg.prediction);
     else if (msg.type === "status_full") applyStatus(msg.status);
     else if (msg.type === "session") setRecording(msg.recording, msg.session);
+    else if (msg.type === "model") renderModel(msg.model);
   };
   ws.onclose = () => setTimeout(connect, 2000);
   setInterval(() => ws.readyState === WebSocket.OPEN && ws.send("ping"), 20000);
@@ -315,6 +433,9 @@ function connect() {
 GROUPS.forEach((g) => (charts[g.canvas] = makeChart(g)));
 connect();
 refreshRecordings();
-fetch("/api/status").then((r) => r.json()).then((s) => loadPorts(s.source.port));
-setInterval(async () => applyStatus(await (await fetch("/api/status")).json()), 1000);
+fetch("/api/status").then((r) => r.json()).then((s) => {
+  applyStatus(s);
+  loadPorts(s.source.port);
+});
+setInterval(async () => applyStatus(await (await fetch("/api/status")).json()), 2000);
 setInterval(refreshRecordings, 15000);
