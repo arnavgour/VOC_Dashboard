@@ -220,7 +220,8 @@ function renderModel(model) {
     const acc = model.metrics && model.metrics.accuracy != null
       ? ` · ${(model.metrics.accuracy * 100).toFixed(0)}%`
       : "";
-    pill.textContent = `model: ready${acc}`;
+    const backend = model.backend === "nearest_centroid" ? " · simple" : "";
+    pill.textContent = `model: ready${acc}${backend}`;
     pill.className = "pill good";
   } else {
     pill.textContent = "model: not ready";

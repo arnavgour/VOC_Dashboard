@@ -113,16 +113,12 @@ class SerialSource(threading.Thread):
         while not self._stop.is_set():
             handle = None
             try:
-                try:
-                    handle = serial.Serial(
-                        self.port,
-                        self.baud,
-                        timeout=1,
-                        write_timeout=1,
-                        exclusive=False,
-                    )
-                except TypeError:
-                    handle = serial.Serial(self.port, self.baud, timeout=1)
+                handle = serial.Serial(
+                    self.port,
+                    self.baud,
+                    timeout=1,
+                    write_timeout=1,
+                )
                 self.on_status("connected", None)
                 self._read_loop(handle)
             except (serial.SerialException, OSError) as exc:
