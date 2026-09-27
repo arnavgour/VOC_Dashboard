@@ -20,19 +20,16 @@ RawCallback = Callable[[str], None]
 SEEED_VID = 0x2886  # Seeed Studio, i.e. the Wio Terminal
 
 
-def list_ports() -> List[Dict[str, object]]:
-    """Serial ports, most plausible board first.
-
-    macOS lists every paired Bluetooth device as a serial port. Those open
-    successfully and then deliver nothing, which looks identical to a working
-    connection, so rank the real USB devices above them.
-    """
+def _scan_ports() -> List[Dict[str, object]]:
     ports = []
     for p in serial.tools.list_ports.comports():
-        name = p.device.lower()
+        name = (p.device or "").lower()
+        desc = (p.description or "").lower()
         if p.vid == SEEED_VID:
             rank = 0
-        elif "usbmodem" in name or "usbserial" in name or "ttyacm" in name or "ttyusb" in name:
+        elif any(token in name for token in ("usbmodem", "usbserial", "ttyacm", "ttyusb")):
+            rank = 1
+        elif name.startswith("com") and "bluetooth" not in desc and "bth" not in desc:
             rank = 1
         else:
             rank = 2
@@ -49,6 +46,30 @@ def list_ports() -> List[Dict[str, object]]:
     for p in ports:
         del p["_rank"]
     return ports
+
+
+def list_ports(timeout_s: float = 4.0) -> List[Dict[str, object]]:
+    """Serial ports, most plausible board first.
+
+    comports() can block for a long time on Windows when Bluetooth devices are
+    enumerated, so the scan runs with a timeout.
+    """
+    holder: List[List[Dict[str, object]]] = []
+
+    def run() -> None:
+        try:
+            holder.append(_scan_ports())
+        except Exception as exc:
+            log.warning("serial port scan failed: %s", exc)
+            holder.append([])
+
+    thread = threading.Thread(target=run, name="list-ports", daemon=True)
+    thread.start()
+    thread.join(timeout_s)
+    if thread.is_alive():
+        log.warning("serial port scan timed out after %ss", timeout_s)
+        return []
+    return holder[0] if holder else []
 
 
 def _looks_like_header(parts: List[str]) -> bool:
@@ -92,7 +113,16 @@ class SerialSource(threading.Thread):
         while not self._stop.is_set():
             handle = None
             try:
-                handle = serial.Serial(self.port, self.baud, timeout=1)
+                try:
+                    handle = serial.Serial(
+                        self.port,
+                        self.baud,
+                        timeout=1,
+                        write_timeout=1,
+                        exclusive=False,
+                    )
+                except TypeError:
+                    handle = serial.Serial(self.port, self.baud, timeout=1)
                 self.on_status("connected", None)
                 self._read_loop(handle)
             except (serial.SerialException, OSError) as exc:

@@ -9,15 +9,19 @@ import logging
 import os
 import threading
 import time
-from typing import Callable, Dict, List, Optional
-
-import joblib
-import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import classification_report
-from sklearn.model_selection import train_test_split
+from typing import Any, Callable, Dict, List, Optional
 
 from .config import Settings
+
+
+def _pandas():
+    import pandas as pd
+    return pd
+
+
+def _joblib():
+    import joblib
+    return joblib
 
 log = logging.getLogger(__name__)
 
@@ -33,7 +37,7 @@ class SmellClassifier:
         self.model_path = os.path.join(settings.data_dir, "breath_model.pkl")
 
         self._lock = threading.Lock()
-        self.model: Optional[RandomForestClassifier] = None
+        self.model: Any = None
         self.ready = False
         self.training = False
         self.last_trained_at: Optional[float] = None
@@ -43,14 +47,16 @@ class SmellClassifier:
         self.source_rows = 0
         self.source_classes: Dict[str, int] = {}
 
-        self._load()
+        # Load off the main thread — importing sklearn/joblib on Windows can
+        # sit silent for a minute and looks like the app is frozen.
+        threading.Thread(target=self._load, name="voc-model-load", daemon=True).start()
 
     # -- persistence -------------------------------------------------------
     def _load(self) -> None:
         if not os.path.exists(self.model_path):
             return
         try:
-            payload = joblib.load(self.model_path)
+            payload = _joblib().load(self.model_path)
             if isinstance(payload, dict):
                 self.model = payload.get("model")
                 self.features = payload.get("features") or self.features
@@ -65,7 +71,7 @@ class SmellClassifier:
 
     def _save(self) -> None:
         os.makedirs(self.settings.data_dir, exist_ok=True)
-        joblib.dump(
+        _joblib().dump(
             {
                 "model": self.model,
                 "features": self.features,
@@ -76,7 +82,8 @@ class SmellClassifier:
         )
 
     # -- data --------------------------------------------------------------
-    def _load_csv(self) -> pd.DataFrame:
+    def _load_csv(self):
+        pd = _pandas()
         directory = self.settings.data_dir
         if not os.path.isdir(directory):
             return pd.DataFrame()
@@ -95,13 +102,13 @@ class SmellClassifier:
             frames.append(frame)
         return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
-    def _load_influx(self) -> pd.DataFrame:
+    def _load_influx(self):
         if not self.settings.influx_configured:
-            return pd.DataFrame()
+            return _pandas().DataFrame()
         try:
             from influxdb_client import InfluxDBClient
         except ImportError:
-            return pd.DataFrame()
+            return _pandas().DataFrame()
 
         lookback = self.settings.train_lookback
         query = (
@@ -120,17 +127,18 @@ class SmellClassifier:
                 result = client.query_api().query_data_frame(query)
         except Exception as exc:
             log.warning("influx query for training failed: %s", exc)
-            return pd.DataFrame()
+            return _pandas().DataFrame()
 
         if isinstance(result, list):
+            pd = _pandas()
             if not result:
                 return pd.DataFrame()
             return pd.concat(result, ignore_index=True)
         if result is None or result.empty:
-            return pd.DataFrame()
+            return _pandas().DataFrame()
         return result
 
-    def _prepare(self, raw: pd.DataFrame) -> Optional[pd.DataFrame]:
+    def _prepare(self, raw):
         if raw is None or raw.empty or "item" not in raw.columns:
             return None
         features = [f for f in self.features if f in raw.columns]
@@ -160,6 +168,11 @@ class SmellClassifier:
                 self.training = False
 
     def _train_unlocked(self) -> dict:
+        from sklearn.ensemble import RandomForestClassifier
+        from sklearn.metrics import classification_report
+        from sklearn.model_selection import train_test_split
+
+        pd = _pandas()
         csv_df = self._load_csv()
         influx_df = self._load_influx()
         parts = [p for p in (csv_df, influx_df) if p is not None and not p.empty]
@@ -260,7 +273,7 @@ class SmellClassifier:
         row = {name: sample.get(name) for name in features}
         if any(value is None for value in row.values()):
             return None
-        frame = pd.DataFrame([row], columns=features)
+        frame = _pandas().DataFrame([row], columns=features)
         try:
             label = model.predict(frame)[0]
             proba = model.predict_proba(frame)[0]

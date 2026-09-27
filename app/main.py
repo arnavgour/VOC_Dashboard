@@ -1,5 +1,7 @@
 """FastAPI app: REST control plane + WebSocket sample stream + static dashboard."""
 
+print("Starting VOC Dashboard…", flush=True)
+
 import argparse
 import asyncio
 import logging
@@ -306,7 +308,8 @@ def cli() -> None:
     if args.simulate:
         os.environ["VOC_SIMULATE"] = "1"
 
-    print(f"\nDashboard: http://{args.host}:{args.http_port}")
+    url = f"http://{args.host}:{args.http_port}"
+    print(f"\nDashboard is running. Open this in your browser:\n  {url}\n", flush=True)
     uvicorn.run(app, host=args.host, port=args.http_port, log_level="info")
 
 
