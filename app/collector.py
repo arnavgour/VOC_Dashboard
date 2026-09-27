@@ -318,6 +318,34 @@ class Collector:
                     rows.append(row)
         return {"file": safe, "columns": header, "rows": rows, "total": total, "limit": limit}
 
+    def delete_recording(self, filename: str) -> dict:
+        path = self.recording_path(filename)
+        with self._lock:
+            if self.session and self.session.csv_path:
+                current = os.path.abspath(self.session.csv_path)
+                if os.path.abspath(path) == current:
+                    raise ValueError("cannot delete the session that is recording now — stop it first")
+        os.remove(path)
+        return {"deleted": os.path.basename(path), "kind": "session"}
+
+    def delete_item(self, item: str) -> dict:
+        label = (item or "").strip()
+        if not label:
+            raise ValueError("item name is required")
+        with self._lock:
+            if self.session and self.session.item == label:
+                raise ValueError("cannot delete the item that is recording now — stop it first")
+        removed = []
+        for row in self.list_recordings():
+            if row["item"] != label:
+                continue
+            path = os.path.join(self.settings.data_dir, row["file"])
+            os.remove(path)
+            removed.append(row["file"])
+        if not removed:
+            raise FileNotFoundError(label)
+        return {"deleted": removed, "item": label, "kind": "item", "count": len(removed)}
+
     def recording_path(self, filename: str) -> str:
         safe = os.path.basename(filename)
         if safe != filename or not safe.endswith(".csv"):

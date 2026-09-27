@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=nav4">
+  <link rel="stylesheet" href="/static/style.css?v=graphs8">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
 <body>
@@ -15,7 +15,6 @@
     <div class="brand">VOC</div>
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="capture" role="tab">Capture</button>
-      <button class="tab" data-tab="live" role="tab">Live</button>
       <button class="tab" data-tab="classify" role="tab">Classify</button>
       <button class="tab" data-tab="dataset" role="tab">Data</button>
     </nav>
@@ -29,60 +28,64 @@
 
   <main class="app">
     <section id="tab-capture" class="tab-page active" role="tabpanel">
-      <article class="panel">
-        <div class="source-bar">
-          <label class="toggle" title="Use fake data">
-            <input type="checkbox" id="sim-toggle">
-            <span class="track"><span class="knob"></span></span>
-            <span id="sim-text">Sim</span>
+      <div class="capture-split">
+        <article class="panel">
+          <div class="source-bar">
+            <label class="toggle" title="Use fake data">
+              <input type="checkbox" id="sim-toggle">
+              <span class="track"><span class="knob"></span></span>
+              <span id="sim-text">Sim</span>
+            </label>
+            <select id="port-select" title="Serial port"></select>
+          </div>
+          <div class="panel-head">
+            <h2>New recording</h2>
+            <span id="rec-dot" class="dot idle"></span>
+          </div>
+          <label class="field">
+            <span>Item / smell</span>
+            <input id="item" list="known-items" placeholder="coffee, baseline air, …" autocomplete="off">
+            <datalist id="known-items"></datalist>
           </label>
-          <select id="port-select" title="Serial port"></select>
-        </div>
-        <div class="panel-head">
-          <h2>New recording</h2>
-          <span id="rec-dot" class="dot idle"></span>
-        </div>
-        <label class="field">
-          <span>Item / smell</span>
-          <input id="item" list="known-items" placeholder="coffee, baseline air, …" autocomplete="off">
-          <datalist id="known-items"></datalist>
-        </label>
-        <label class="field">
-          <span>Notes</span>
-          <input id="notes" placeholder="optional">
-        </label>
-        <div class="capture-row">
-          <label class="field compact">
-            <span>Auto-stop</span>
-            <select id="duration">
-              <option value="">no limit</option>
-              <option value="30">30 s</option>
-              <option value="60" selected>60 s</option>
-              <option value="120">2 min</option>
-              <option value="300">5 min</option>
-            </select>
+          <label class="field">
+            <span>Notes</span>
+            <input id="notes" placeholder="optional">
           </label>
-          <button id="btn-record" class="primary">Start recording</button>
-        </div>
-        <p id="rec-state" class="rec-idle">Idle — nothing is being saved.</p>
-      </article>
-    </section>
-
-    <section id="tab-live" class="tab-page" role="tabpanel" hidden>
+          <div class="capture-row">
+            <label class="field compact">
+              <span>Auto-stop</span>
+              <select id="duration">
+                <option value="">no limit</option>
+                <option value="30">30 s</option>
+                <option value="60" selected>60 s</option>
+                <option value="120">2 min</option>
+                <option value="300">5 min</option>
+              </select>
+            </label>
+            <button id="btn-record" class="primary">Start recording</button>
+          </div>
+          <p id="rec-state" class="rec-idle">Idle — nothing is being saved.</p>
+        </article>
+        <section class="panel raw-panel">
+          <h2>Raw serial</h2>
+          <pre id="raw"></pre>
+        </section>
+      </div>
       <section class="tiles" id="tiles"></section>
-      <section class="charts">
-        <div class="card"><canvas id="chart-env"></canvas></div>
-        <div class="card"><canvas id="chart-gas"></canvas></div>
-        <div class="card"><canvas id="chart-mics"></canvas></div>
-      </section>
-      <section class="panel raw-panel">
-        <h2>Raw serial</h2>
-        <pre id="raw"></pre>
+      <section class="graph-section">
+        <div class="graph-head">
+          <h2>Graphs</h2>
+          <div class="seg" role="group" aria-label="Graph grouping">
+            <button type="button" id="graph-sensor" data-mode="sensor">Sensor</button>
+            <button type="button" id="graph-parameter" data-mode="parameter" class="active">Parameter</button>
+          </div>
+        </div>
+        <div id="charts" class="charts parameter"></div>
       </section>
     </section>
 
     <section id="tab-classify" class="tab-page" role="tabpanel" hidden>
-      <article class="panel">
+      <article class="panel narrow">
         <div class="panel-head">
           <h2>Classification</h2>
           <button id="btn-train" class="ghost">Retrain</button>
@@ -117,6 +120,7 @@
                   <th>Samples</th>
                   <th>Size</th>
                   <th>Saved</th>
+                  <th></th>
                 </tr>
               </thead>
               <tbody id="recordings"></tbody>
@@ -125,7 +129,10 @@
           <div class="preview">
             <div class="preview-head">
               <h3 id="preview-title">Select a recording</h3>
-              <a id="preview-download" class="ghost hidden" href="#">CSV</a>
+              <div class="preview-actions">
+                <a id="preview-download" class="ghost hidden" href="#">CSV</a>
+                <button id="preview-delete" class="ghost danger hidden" type="button">Delete session</button>
+              </div>
             </div>
             <div class="table-wrap tall">
               <table>
@@ -133,12 +140,12 @@
                 <tbody id="preview-body"></tbody>
               </table>
             </div>
-            <p id="preview-note" class="hint">Click a row to inspect samples.</p>
+            <p id="preview-note" class="hint">Click a row to inspect samples. Delete removes that session from training.</p>
           </div>
         </div>
       </section>
     </section>
   </main>
-  <script src="/static/app.js?v=nav3"></script>
+  <script src="/static/app.js?v=graphs8"></script>
 </body>
 </html>

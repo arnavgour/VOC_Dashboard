@@ -239,6 +239,30 @@ def get_recording_preview(filename: str, limit: int = 200):
         raise HTTPException(status_code=404, detail="recording not found")
 
 
+@app.delete("/api/recordings/{filename}")
+def delete_recording(filename: str):
+    try:
+        result = collector.delete_recording(filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="recording not found")
+    classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
+    return result
+
+
+@app.delete("/api/items")
+def delete_item(name: str):
+    try:
+        result = collector.delete_item(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="item not found")
+    classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
+    return result
+
+
 @app.get("/api/recordings/{filename}/download")
 def download_recording(filename: str):
     try:

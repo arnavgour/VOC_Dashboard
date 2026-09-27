@@ -93,12 +93,31 @@ html, body {
 .app {
   width: min(1100px, 100%);
   margin: 0 auto;
-  padding: 20px 16px 40px;
+  padding: 16px 16px 32px;
   min-width: 0;
 }
 
 .tab-page { display: none; min-width: 0; }
 .tab-page.active { display: block; }
+
+.capture-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: stretch;
+  margin-bottom: 12px;
+}
+.capture-split .panel { height: 100%; }
+.raw-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.raw-panel pre {
+  flex: 1;
+  min-height: 180px;
+  height: auto;
+}
 
 .panel {
   background: var(--panel);
@@ -106,10 +125,8 @@ html, body {
   border-radius: 14px;
   padding: 16px;
   min-width: 0;
-  max-width: 560px;
 }
-#tab-dataset .panel,
-#tab-live .panel { max-width: none; }
+.panel.narrow { max-width: 560px; }
 
 .panel-head {
   display: flex;
@@ -281,7 +298,7 @@ button.ghost {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
   gap: 8px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 .tile {
   background: var(--panel);
@@ -300,30 +317,81 @@ button.ghost {
   text-overflow: ellipsis;
 }
 
+.graph-section { min-width: 0; }
+.graph-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.graph-head h2 {
+  margin: 0;
+  font-size: 12px;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.seg {
+  display: flex;
+  background: #1b242c;
+  border-radius: 8px;
+  padding: 2px;
+}
+.seg button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-weight: 600;
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.seg button.active { background: #0c1217; color: var(--text); }
+
 .charts {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
   gap: 12px;
-  margin-bottom: 14px;
+  margin-bottom: 0;
+}
+.charts.parameter {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
 }
 .card {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 8px;
-  height: 230px;
+  height: 240px;
   min-width: 0;
   overflow: hidden;
 }
+.charts.parameter .card { height: 190px; }
 
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 1px solid var(--line);
   background: #0c1217;
   border-radius: 99px;
   padding: 4px 8px;
   font-size: 12px;
 }
+.chip button,
+button.danger {
+  border: 0;
+  background: transparent;
+  color: var(--rec);
+  font-size: 12px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.preview-actions { display: flex; align-items: center; gap: 6px; }
 
 .library-grid {
   display: grid;
@@ -369,7 +437,7 @@ pre {
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 10px;
-  height: 140px;
+  min-height: 140px;
   overflow: auto;
   font: 12px/1.45 "IBM Plex Mono", monospace;
   color: var(--muted);
@@ -380,6 +448,7 @@ pre {
   .navbar { flex-wrap: wrap; height: auto; padding: 8px 12px; gap: 8px; }
   .tabs { order: 3; flex: 1 1 100%; }
   .nav-status { margin-left: auto; }
-  .library-grid { grid-template-columns: minmax(0, 1fr); }
+  .library-grid,
+  .capture-split { grid-template-columns: minmax(0, 1fr); }
   .stat { max-width: 72px; }
 }

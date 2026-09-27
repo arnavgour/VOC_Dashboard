@@ -1,20 +1,25 @@
 const MAX_POINTS = 300;
 
-const GROUPS = [
-  { canvas: "chart-env", title: "Environment", fields: ["temp", "humd", "pres"] },
-  { canvas: "chart-gas", title: "CO2 / VOC", fields: ["co2", "voc1", "voc2"] },
-  { canvas: "chart-mics", title: "MiCS gases", fields: ["no2", "eth", "co"] },
+const SENSOR_GROUPS = [
+  { id: "env", title: "Environment", fields: ["temp", "humd", "pres"] },
+  { id: "gas", title: "CO2 / VOC", fields: ["co2", "voc1", "voc2"] },
+  { id: "mics", title: "MiCS gases", fields: ["no2", "eth", "co"] },
 ];
+
+const ALL_FIELDS = SENSOR_GROUPS.flatMap((g) => g.fields);
 
 const UNITS = {
   temp: "°C", humd: "%", pres: "kPa", co2: "ppm",
   voc1: "raw", voc2: "", no2: "ppm", eth: "ppm", co: "ppm",
 };
 
-const COLORS = ["#3ee0c3", "#6ea8ff", "#ffb347", "#ff6b9d", "#b47cff", "#f4e04d"];
+const COLORS = ["#3ee0c3", "#6ea8ff", "#ffb347", "#ff6b9d", "#b47cff", "#f4e04d", "#7ee0ff", "#ff8a65", "#c5e1a5"];
+const FIELD_COLOR = Object.fromEntries(ALL_FIELDS.map((f, i) => [f, COLORS[i % COLORS.length]]));
 
 const charts = {};
+const sampleHistory = [];
 const tiles = {};
+let chartMode = "parameter";
 let recording = false;
 let switching = false;
 let knownFields = [];
@@ -27,17 +32,20 @@ function esc(value) {
   ));
 }
 
-function makeChart(group) {
-  const ctx = document.getElementById(group.canvas);
-  return new Chart(ctx, {
+function fieldLabel(f) {
+  return UNITS[f] ? `${f} (${UNITS[f]})` : f;
+}
+
+function makeChart(canvas, title, fields) {
+  return new Chart(canvas, {
     type: "line",
     data: {
-      datasets: group.fields.map((f, i) => ({
-        label: UNITS[f] ? `${f} (${UNITS[f]})` : f,
+      datasets: fields.map((f, i) => ({
+        label: fieldLabel(f),
         fieldName: f,
         data: [],
-        borderColor: COLORS[i % COLORS.length],
-        backgroundColor: COLORS[i % COLORS.length],
+        borderColor: FIELD_COLOR[f] || COLORS[i % COLORS.length],
+        backgroundColor: FIELD_COLOR[f] || COLORS[i % COLORS.length],
         borderWidth: 1.6,
         pointRadius: 0,
         tension: 0.25,
@@ -50,11 +58,53 @@ function makeChart(group) {
       animation: false,
       interaction: { mode: "index", intersect: false },
       plugins: {
-        title: { display: true, text: group.title, color: "#8aa0ad", align: "start" },
-        legend: { labels: { color: "#8aa0ad", boxWidth: 10, font: { size: 11 } } },
+        title: { display: true, text: title, color: "#8aa0ad", align: "start", font: { size: 12 } },
+        legend: {
+          display: fields.length > 1,
+          labels: { color: "#8aa0ad", boxWidth: 10, font: { size: 11 } },
+        },
       },
-      scales: buildScales(group.fields),
+      scales: buildScales(fields),
     },
+  });
+}
+
+function rebuildCharts() {
+  Object.values(charts).forEach((chart) => chart.destroy());
+  Object.keys(charts).forEach((k) => delete charts[k]);
+  const host = document.getElementById("charts");
+  host.innerHTML = "";
+  host.classList.toggle("parameter", chartMode === "parameter");
+
+  const specs = chartMode === "sensor"
+    ? SENSOR_GROUPS.map((g) => ({ id: g.id, title: g.title, fields: g.fields }))
+    : ALL_FIELDS.map((f) => ({ id: f, title: fieldLabel(f), fields: [f] }));
+
+  specs.forEach((spec) => {
+    const card = document.createElement("div");
+    card.className = "card";
+    const canvas = document.createElement("canvas");
+    canvas.id = `chart-${spec.id}`;
+    card.appendChild(canvas);
+    host.appendChild(card);
+    charts[spec.id] = makeChart(canvas, spec.title, spec.fields);
+  });
+
+  sampleHistory.forEach((sample) => applySampleToCharts(sample.t, sample.values, false));
+  Object.values(charts).forEach((chart) => chart.update("none"));
+}
+
+function applySampleToCharts(t, values, update) {
+  Object.values(charts).forEach((chart) => {
+    let touched = false;
+    chart.data.datasets.forEach((ds) => {
+      const v = values[ds.fieldName];
+      if (v === undefined) return;
+      ds.data.push({ x: t, y: v });
+      if (ds.data.length > MAX_POINTS) ds.data.shift();
+      touched = true;
+    });
+    if (touched && update) chart.update("none");
   });
 }
 
@@ -101,18 +151,9 @@ function pushSample(t, values, prediction) {
   for (const [name, value] of Object.entries(values)) {
     if (tiles[name]) tiles[name].textContent = value;
   }
-  for (const group of GROUPS) {
-    const chart = charts[group.canvas];
-    let touched = false;
-    chart.data.datasets.forEach((ds) => {
-      const v = values[ds.fieldName];
-      if (v === undefined) return;
-      ds.data.push({ x: t, y: v });
-      if (ds.data.length > MAX_POINTS) ds.data.shift();
-      touched = true;
-    });
-    if (touched) chart.update("none");
-  }
+  sampleHistory.push({ t, values });
+  if (sampleHistory.length > MAX_POINTS) sampleHistory.shift();
+  applySampleToCharts(t, values, true);
   rateWindow.push(t);
   while (rateWindow.length && t - rateWindow[0] > 5) rateWindow.shift();
   const hz = rateWindow.length > 1
@@ -279,9 +320,19 @@ async function refreshRecordings() {
       <td>${r.samples ?? "—"}</td>
       <td>${((r.size || 0) / 1024).toFixed(1)} kB</td>
       <td>${r.modified ? new Date(r.modified * 1000).toLocaleString() : "—"}</td>
+      <td><button type="button" class="danger" data-del-file="${esc(r.file)}" data-del-item="${esc(r.item)}">Delete</button></td>
     `;
-    tr.addEventListener("click", () => showPreview(r.file, r.item));
+    tr.addEventListener("click", (ev) => {
+      if (ev.target.closest("button")) return;
+      showPreview(r.file, r.item);
+    });
     body.appendChild(tr);
+  });
+  body.querySelectorAll("[data-del-file]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      deleteSession(btn.dataset.delFile, btn.dataset.delItem);
+    });
   });
 
   const list = document.getElementById("known-items");
@@ -298,8 +349,11 @@ async function refreshRecordings() {
   (data.classes || []).forEach((c) => {
     const chip = document.createElement("span");
     chip.className = "chip";
-    chip.innerHTML = `${esc(c.item)} <strong>${c.samples}</strong> · ${c.recordings} run${c.recordings === 1 ? "" : "s"}`;
+    chip.innerHTML = `${esc(c.item)} <strong>${c.samples}</strong> · ${c.recordings} run${c.recordings === 1 ? "" : "s"} <button type="button" class="danger" data-del-item="${esc(c.item)}" title="Delete all sessions for this item">✕</button>`;
     chips.appendChild(chip);
+  });
+  chips.querySelectorAll("[data-del-item]").forEach((btn) => {
+    btn.addEventListener("click", () => deleteItem(btn.dataset.delItem));
   });
 }
 
@@ -313,6 +367,9 @@ async function showPreview(filename, item) {
   const link = document.getElementById("preview-download");
   link.href = `/api/recordings/${encodeURIComponent(filename)}/download`;
   link.classList.remove("hidden");
+  const del = document.getElementById("preview-delete");
+  del.classList.remove("hidden");
+  del.onclick = () => deleteSession(filename, item);
   document.getElementById("preview-note").textContent =
     preview.total > preview.limit ? `Showing first ${preview.limit} of ${preview.total} samples.` : `${preview.total} samples in this session.`;
 
@@ -327,7 +384,55 @@ async function showPreview(filename, item) {
   });
 }
 
+async function deleteSession(filename, item) {
+  if (!filename) return;
+  if (!confirm(`Delete this session${item ? ` for “${item}”` : ""}? It will be removed from training.`)) return;
+  const resp = await fetch(`/api/recordings/${encodeURIComponent(filename)}`, { method: "DELETE" });
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    alert(body.detail || "Could not delete session");
+    return;
+  }
+  if (selectedFile === filename) {
+    selectedFile = null;
+    document.getElementById("preview-title").textContent = "Select a recording";
+    document.getElementById("preview-download").classList.add("hidden");
+    document.getElementById("preview-delete").classList.add("hidden");
+    document.getElementById("preview-head").innerHTML = "";
+    document.getElementById("preview-body").innerHTML = "";
+    document.getElementById("preview-note").textContent = "Click a row to inspect samples.";
+  }
+  refreshRecordings();
+}
+
+async function deleteItem(item) {
+  if (!item) return;
+  if (!confirm(`Delete ALL sessions for “${item}”? This item will leave the training set.`)) return;
+  const resp = await fetch(`/api/items?name=${encodeURIComponent(item)}`, { method: "DELETE" });
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    alert(body.detail || "Could not delete item");
+    return;
+  }
+  selectedFile = null;
+  document.getElementById("preview-title").textContent = "Select a recording";
+  document.getElementById("preview-download").classList.add("hidden");
+  document.getElementById("preview-delete").classList.add("hidden");
+  document.getElementById("preview-head").innerHTML = "";
+  document.getElementById("preview-body").innerHTML = "";
+  refreshRecordings();
+}
+
+function setChartMode(mode) {
+  if (mode === chartMode) return;
+  chartMode = mode;
+  document.getElementById("graph-sensor").classList.toggle("active", mode === "sensor");
+  document.getElementById("graph-parameter").classList.toggle("active", mode === "parameter");
+  rebuildCharts();
+}
+
 function clearCharts() {
+  sampleHistory.length = 0;
   for (const chart of Object.values(charts)) {
     chart.data.datasets.forEach((ds) => (ds.data = []));
     chart.update("none");
@@ -451,7 +556,7 @@ function showTab(name) {
     page.classList.toggle("active", on);
     page.hidden = !on;
   });
-  if (name === "live") {
+  if (name === "capture") {
     Object.values(charts).forEach((chart) => chart.resize());
   }
   if (name === "dataset") refreshRecordings();
@@ -462,9 +567,11 @@ document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => showTab(btn.dataset.tab));
 });
 
-GROUPS.forEach((g) => (charts[g.canvas] = makeChart(g)));
+document.getElementById("graph-sensor").addEventListener("click", () => setChartMode("sensor"));
+document.getElementById("graph-parameter").addEventListener("click", () => setChartMode("parameter"));
+rebuildCharts();
 const initialTab = (location.hash || "#capture").slice(1);
-showTab(["capture", "live", "classify", "dataset"].includes(initialTab) ? initialTab : "capture");
+showTab(["capture", "classify", "dataset"].includes(initialTab) ? initialTab : "capture");
 connect();
 refreshRecordings();
 fetch("/api/status").then((r) => r.json()).then((s) => {
