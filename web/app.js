@@ -118,7 +118,7 @@ function pushSample(t, values, prediction) {
   const hz = rateWindow.length > 1
     ? (rateWindow.length - 1) / (rateWindow[rateWindow.length - 1] - rateWindow[0])
     : 0;
-  document.getElementById("pill-rate").textContent = hz.toFixed(1) + " Hz";
+  document.getElementById("pill-rate").textContent = hz.toFixed(1) + "Hz";
   if (prediction) renderPrediction(prediction);
 }
 
@@ -127,35 +127,43 @@ function applyStatus(s) {
   const silent = s.source.silent_for_s;
   const stalled = s.source.state === "connected" && (silent === null || silent > 5);
   if (stalled) {
-    source.textContent = `serial: no data from ${s.source.port}`;
-    source.className = "pill bad";
-    source.title = "Port opened but nothing is arriving — wrong port, or the sketch is not printing CSV.";
+    source.textContent = "No data";
+    source.className = "stat bad";
+    source.title = `No data from ${s.source.port}`;
+  } else if (s.source.state === "connected") {
+    source.textContent = "Live";
+    source.className = "stat good";
+    source.title = s.source.port || "connected";
+  } else if (s.source.state === "simulated") {
+    source.textContent = "Sim";
+    source.className = "stat warn";
+    source.title = "Simulation";
   } else {
-    source.textContent = `serial: ${s.source.state}${s.source.port ? " · " + s.source.port : ""}`;
-    source.className = "pill " + (s.source.state === "connected" ? "good"
-      : s.source.state === "simulated" ? "warn" : "bad");
-    source.title = s.source.error || "";
+    source.textContent = "Serial";
+    source.className = "stat bad";
+    source.title = s.source.error || s.source.state;
   }
 
   if (!switching) {
     const sim = s.source.mode === "simulate";
     document.getElementById("sim-toggle").checked = sim;
-    document.getElementById("sim-text").textContent = sim ? "Simulation" : "Live sensor";
+    document.getElementById("sim-text").textContent = sim ? "Sim" : "USB";
     document.getElementById("port-select").disabled = sim;
   }
 
   const influx = document.getElementById("pill-influx");
   if (!s.influx.enabled) {
-    influx.textContent = "influx: not configured";
-    influx.className = "pill bad";
+    influx.textContent = "Cloud";
+    influx.className = "stat bad";
+    influx.title = "Influx not configured";
   } else if (s.influx.last_error) {
-    influx.textContent = `influx: error (${s.influx.written} written)`;
-    influx.className = "pill bad";
+    influx.textContent = "Cloud";
+    influx.className = "stat bad";
     influx.title = s.influx.last_error;
   } else {
-    influx.textContent = `influx: ${s.influx.written} written${s.influx.queued ? " · " + s.influx.queued + " queued" : ""}`;
-    influx.className = "pill good";
-    influx.title = s.influx.url || "";
+    influx.textContent = "Cloud";
+    influx.className = "stat good";
+    influx.title = `${s.influx.written} written`;
   }
 
   setRecording(s.recording, s.session);
@@ -183,7 +191,7 @@ function setRecording(on, session) {
     state.textContent = `Recording “${session.item}” — ${session.samples} samples, ${session.elapsed_s}s${limit}`;
     state.className = "rec-live";
   } else {
-    state.textContent = "Idle — sensors stream, nothing is saved until you record.";
+    state.textContent = "Idle — nothing is being saved.";
     state.className = "rec-idle";
   }
   if (wasRecording && !on) {
@@ -215,19 +223,20 @@ function renderModel(model) {
   const meta = document.getElementById("model-meta");
 
   if (model.training) {
-    pill.textContent = "model: training…";
-    pill.className = "pill warn";
+    pill.textContent = "Train";
+    pill.className = "stat warn";
+    pill.title = "Training…";
   } else if (model.ready) {
     const acc = model.metrics && model.metrics.accuracy != null
-      ? ` · ${(model.metrics.accuracy * 100).toFixed(0)}%`
-      : "";
-    const backend = model.backend === "nearest_centroid" ? " · simple" : "";
-    pill.textContent = `model: ready${acc}${backend}`;
-    pill.className = "pill good";
+      ? `${(model.metrics.accuracy * 100).toFixed(0)}%`
+      : "Ready";
+    pill.textContent = acc;
+    pill.className = "stat good";
+    pill.title = model.backend === "nearest_centroid" ? "Simple classifier" : "Random forest ready";
   } else {
-    pill.textContent = "model: not ready";
-    pill.className = "pill bad";
-    pill.title = model.last_error || "";
+    pill.textContent = "Model";
+    pill.className = "stat bad";
+    pill.title = model.last_error || "Model not ready";
   }
 
   if (!model.ready) {
@@ -326,7 +335,7 @@ function clearCharts() {
   Object.values(tiles).forEach((el) => (el.textContent = "–"));
   document.getElementById("raw").textContent = "";
   rateWindow.length = 0;
-  document.getElementById("pill-rate").textContent = "0.0 Hz";
+  document.getElementById("pill-rate").textContent = "0Hz";
 }
 
 async function loadPorts(selected) {
@@ -365,7 +374,7 @@ async function setSource(mode, port) {
 
 document.getElementById("sim-toggle").addEventListener("change", async (ev) => {
   const sim = ev.target.checked;
-  document.getElementById("sim-text").textContent = sim ? "Simulation" : "Live sensor";
+  document.getElementById("sim-text").textContent = sim ? "Sim" : "USB";
   document.getElementById("port-select").disabled = sim;
   if (sim) {
     await setSource("simulate");
@@ -376,7 +385,7 @@ document.getElementById("sim-toggle").addEventListener("change", async (ev) => {
   if (!select.value) {
     alert("No serial ports found. Plug in the Wio Terminal over USB, then switch again.");
     ev.target.checked = true;
-    document.getElementById("sim-text").textContent = "Simulation";
+    document.getElementById("sim-text").textContent = "Sim";
     select.disabled = true;
     return;
   }
@@ -413,7 +422,8 @@ document.getElementById("btn-record").addEventListener("click", async () => {
 });
 
 document.getElementById("btn-train").addEventListener("click", async () => {
-  document.getElementById("pill-model").textContent = "model: training…";
+  document.getElementById("pill-model").textContent = "Train";
+  document.getElementById("pill-model").className = "stat warn";
   const status = await (await fetch("/api/model/train", { method: "POST" })).json();
   renderModel(status);
 });

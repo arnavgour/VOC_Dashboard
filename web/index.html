@@ -7,57 +7,49 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=tabs2">
+  <link rel="stylesheet" href="/static/style.css?v=nav4">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
 <body>
-  <div class="app">
-    <header class="top">
-      <div class="brand">
-        <span class="mark"></span>
-        <div>
-          <h1>VOC Lab</h1>
-          <p>Label · collect · classify smells</p>
-        </div>
-      </div>
-      <div class="pills">
-        <label class="toggle" title="Off = read the real Wio Terminal over USB serial">
-          <input type="checkbox" id="sim-toggle">
-          <span class="track"><span class="knob"></span></span>
-          <span id="sim-text">Simulation</span>
-        </label>
-        <select id="port-select" title="Serial port"></select>
-        <span class="pill" id="pill-source">serial: …</span>
-        <span class="pill" id="pill-influx">influx: …</span>
-        <span class="pill" id="pill-model">model: …</span>
-        <span class="pill" id="pill-rate">0.0 Hz</span>
-      </div>
-    </header>
-
+  <header class="navbar">
+    <div class="brand">VOC</div>
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="capture" role="tab">Capture</button>
-      <button class="tab" data-tab="live" role="tab">Live sensors</button>
-      <button class="tab" data-tab="classify" role="tab">Classification</button>
-      <button class="tab" data-tab="dataset" role="tab">Saved data</button>
+      <button class="tab" data-tab="live" role="tab">Live</button>
+      <button class="tab" data-tab="classify" role="tab">Classify</button>
+      <button class="tab" data-tab="dataset" role="tab">Data</button>
     </nav>
+    <div class="nav-status">
+      <span class="stat" id="pill-source" title="Serial">Serial</span>
+      <span class="stat" id="pill-influx" title="Influx">Cloud</span>
+      <span class="stat" id="pill-model" title="Model">Model</span>
+      <span class="stat" id="pill-rate">0 Hz</span>
+    </div>
+  </header>
 
+  <main class="app">
     <section id="tab-capture" class="tab-page active" role="tabpanel">
-      <article class="panel capture">
+      <article class="panel">
+        <div class="source-bar">
+          <label class="toggle" title="Use fake data">
+            <input type="checkbox" id="sim-toggle">
+            <span class="track"><span class="knob"></span></span>
+            <span id="sim-text">Sim</span>
+          </label>
+          <select id="port-select" title="Serial port"></select>
+        </div>
         <div class="panel-head">
-          <div>
-            <h2>New recording</h2>
-            <p>Name the smell, then start. Nothing is saved until you record.</p>
-          </div>
+          <h2>New recording</h2>
           <span id="rec-dot" class="dot idle"></span>
         </div>
         <label class="field">
           <span>Item / smell</span>
-          <input id="item" list="known-items" placeholder="e.g. Arnav's Mouth Smell, coffee, baseline air" autocomplete="off">
+          <input id="item" list="known-items" placeholder="coffee, baseline air, …" autocomplete="off">
           <datalist id="known-items"></datalist>
         </label>
         <label class="field">
           <span>Notes</span>
-          <input id="notes" placeholder="distance, lid open, room conditions…">
+          <input id="notes" placeholder="optional">
         </label>
         <div class="capture-row">
           <label class="field compact">
@@ -72,7 +64,7 @@
           </label>
           <button id="btn-record" class="primary">Start recording</button>
         </div>
-        <p id="rec-state" class="rec-idle">Idle — sensors stream, nothing is being saved.</p>
+        <p id="rec-state" class="rec-idle">Idle — nothing is being saved.</p>
       </article>
     </section>
 
@@ -90,16 +82,13 @@
     </section>
 
     <section id="tab-classify" class="tab-page" role="tabpanel" hidden>
-      <article class="panel predict wide">
+      <article class="panel">
         <div class="panel-head">
-          <div>
-            <h2>Live classification</h2>
-            <p>Predicts the current smell from the latest sensor reading. Retrains when you stop a capture.</p>
-          </div>
+          <h2>Classification</h2>
           <button id="btn-train" class="ghost">Retrain</button>
         </div>
         <div id="pred-empty" class="pred-empty">
-          Record at least two different smells on the Capture tab. When you stop a session the model retrains automatically.
+          Record at least two different smells on Capture. The model retrains when you stop.
         </div>
         <div id="pred-live" class="pred-live hidden">
           <div class="pred-label" id="pred-item">—</div>
@@ -112,12 +101,10 @@
     </section>
 
     <section id="tab-dataset" class="tab-page" role="tabpanel" hidden>
-      <section class="panel library">
+      <section class="panel">
         <div class="panel-head">
-          <div>
-            <h2>Saved dataset</h2>
-            <p id="library-summary">No recordings yet</p>
-          </div>
+          <h2>Saved data</h2>
+          <p id="library-summary">No recordings yet</p>
         </div>
         <div id="class-chips" class="chips"></div>
         <div class="library-grid">
@@ -138,7 +125,7 @@
           <div class="preview">
             <div class="preview-head">
               <h3 id="preview-title">Select a recording</h3>
-              <a id="preview-download" class="ghost hidden" href="#">Download CSV</a>
+              <a id="preview-download" class="ghost hidden" href="#">CSV</a>
             </div>
             <div class="table-wrap tall">
               <table>
@@ -146,12 +133,12 @@
                 <tbody id="preview-body"></tbody>
               </table>
             </div>
-            <p id="preview-note" class="hint">Click a row to inspect every labelled sample.</p>
+            <p id="preview-note" class="hint">Click a row to inspect samples.</p>
           </div>
         </div>
       </section>
     </section>
-  </div>
-  <script src="/static/app.js?v=tabs2"></script>
+  </main>
+  <script src="/static/app.js?v=nav3"></script>
 </body>
 </html>
