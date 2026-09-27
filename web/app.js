@@ -296,10 +296,22 @@ function renderModel(model) {
 
   const m = model.metrics || {};
   const classes = m.classes ? Object.keys(m.classes).length : 0;
+  const scale = m.scaling || {};
+  const modes = Object.values(scale.modes || {});
+  const scaleLabel = !modes.length
+    ? "—"
+    : modes.every((mode) => mode === "normalize")
+      ? "min–max"
+      : modes.every((mode) => mode === "standardize")
+        ? "z-score"
+        : "mixed";
+  const dropped = (scale.dropped || []).join(", ") || "—";
   meta.innerHTML = `
     <div><dt>Samples</dt><dd>${m.samples ?? 0}</dd></div>
     <div><dt>Classes</dt><dd>${classes}</dd></div>
     <div><dt>Accuracy</dt><dd>${m.accuracy != null ? (m.accuracy * 100).toFixed(1) + "%" : "—"}</dd></div>
+    <div><dt>Scale</dt><dd>${esc(scaleLabel)}</dd></div>
+    <div><dt>Dropped</dt><dd>${esc(dropped)}</dd></div>
   `;
 }
 
@@ -387,7 +399,11 @@ async function showPreview(filename, item) {
 async function deleteSession(filename, item) {
   if (!filename) return;
   if (!confirm(`Delete this session${item ? ` for “${item}”` : ""}? It will be removed from training.`)) return;
-  const resp = await fetch(`/api/recordings/${encodeURIComponent(filename)}`, { method: "DELETE" });
+  const resp = await fetch("/api/delete/recording", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ filename }),
+  });
   const body = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     alert(body.detail || "Could not delete session");
@@ -408,7 +424,11 @@ async function deleteSession(filename, item) {
 async function deleteItem(item) {
   if (!item) return;
   if (!confirm(`Delete ALL sessions for “${item}”? This item will leave the training set.`)) return;
-  const resp = await fetch(`/api/items?name=${encodeURIComponent(item)}`, { method: "DELETE" });
+  const resp = await fetch("/api/delete/item", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: item }),
+  });
   const body = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     alert(body.detail || "Could not delete item");

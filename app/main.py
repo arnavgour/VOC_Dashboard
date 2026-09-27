@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from typing import List, Optional, Set
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -162,6 +163,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="VOC Dashboard", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class LabelBody(BaseModel):
@@ -178,6 +185,14 @@ class RecordBody(BaseModel):
 class SourceBody(BaseModel):
     mode: str  # "simulate" | "serial"
     port: Optional[str] = None
+
+
+class DeleteRecordingBody(BaseModel):
+    filename: str
+
+
+class DeleteItemBody(BaseModel):
+    name: str
 
 
 @app.get("/api/status")
@@ -239,8 +254,7 @@ def get_recording_preview(filename: str, limit: int = 200):
         raise HTTPException(status_code=404, detail="recording not found")
 
 
-@app.delete("/api/recordings/{filename}")
-def delete_recording(filename: str):
+def _delete_recording(filename: str) -> dict:
     try:
         result = collector.delete_recording(filename)
     except ValueError as exc:
@@ -251,8 +265,7 @@ def delete_recording(filename: str):
     return result
 
 
-@app.delete("/api/items")
-def delete_item(name: str):
+def _delete_item(name: str) -> dict:
     try:
         result = collector.delete_item(name)
     except ValueError as exc:
@@ -261,6 +274,26 @@ def delete_item(name: str):
         raise HTTPException(status_code=404, detail="item not found")
     classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
     return result
+
+
+@app.post("/api/delete/recording")
+def post_delete_recording(body: DeleteRecordingBody):
+    return _delete_recording(body.filename)
+
+
+@app.post("/api/delete/item")
+def post_delete_item(body: DeleteItemBody):
+    return _delete_item(body.name)
+
+
+@app.delete("/api/recordings/{filename}")
+def delete_recording(filename: str):
+    return _delete_recording(filename)
+
+
+@app.delete("/api/items")
+def delete_item(name: str):
+    return _delete_item(name)
 
 
 @app.get("/api/recordings/{filename}/download")

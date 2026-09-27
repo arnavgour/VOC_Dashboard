@@ -92,6 +92,144 @@ DEFAULT_FEATURES = ["co", "co2", "eth", "humd", "no2", "pres", "temp", "voc1", "
 MIN_CLASSES = 2
 MIN_SAMPLES = 8
 
+PREP_DROP = -1
+PREP_NONE = 0
+PREP_STD = 1
+PREP_NORM = 2
+
+MODE_NAMES = {
+    PREP_DROP: "drop",
+    PREP_NONE: "none",
+    PREP_STD: "standardize",
+    PREP_NORM: "normalize",
+}
+
+# Same choices as the ai-nose curation notebook: min-max normalize the
+# non-Gaussian sensor channels; drop pressure (weak smell signal, huge range).
+DEFAULT_PREPROCESS = {
+    "temp": PREP_NORM,
+    "humd": PREP_NORM,
+    "pres": PREP_DROP,
+    "co2": PREP_NORM,
+    "voc1": PREP_NORM,
+    "voc2": PREP_NORM,
+    "no2": PREP_NORM,
+    "eth": PREP_NORM,
+    "co": PREP_NORM,
+}
+
+
+class ColumnScaler:
+    """Per-column normalize / standardize, then reuse the same stats at inference."""
+
+    def __init__(self, modes: Optional[Dict[str, int]] = None):
+        self.modes = dict(modes or DEFAULT_PREPROCESS)
+        self.features: List[str] = []
+        self.kept_modes: List[int] = []
+        self.means: List[float] = []
+        self.std_devs: List[float] = []
+        self.mins: List[float] = []
+        self.ranges: List[float] = []
+
+    def fit(self, rows: List[List[float]], names: List[str]) -> "ColumnScaler":
+        if not rows:
+            raise ValueError("no rows to fit scaler")
+        columns = list(zip(*([float(v) for v in row] for row in rows)))
+        kept_names: List[str] = []
+        kept_modes: List[int] = []
+        means: List[float] = []
+        stds: List[float] = []
+        mins: List[float] = []
+        ranges: List[float] = []
+        for i, name in enumerate(names):
+            mode = int(self.modes.get(name, PREP_NORM))
+            if mode == PREP_DROP:
+                continue
+            col = list(columns[i])
+            n = len(col)
+            mean = sum(col) / n
+            std = (sum((x - mean) ** 2 for x in col) / n) ** 0.5
+            lo = min(col)
+            hi = max(col)
+            kept_names.append(name)
+            kept_modes.append(mode)
+            means.append(mean)
+            stds.append(std)
+            mins.append(lo)
+            ranges.append(hi - lo)
+        self.features = kept_names
+        self.kept_modes = kept_modes
+        self.means = means
+        self.std_devs = stds
+        self.mins = mins
+        self.ranges = ranges
+        return self
+
+    def transform_row(self, sample: Dict[str, float]) -> Optional[List[float]]:
+        out: List[float] = []
+        for i, name in enumerate(self.features):
+            value = sample.get(name)
+            if value is None:
+                return None
+            raw = float(value)
+            mode = self.kept_modes[i]
+            if mode == PREP_STD:
+                denom = self.std_devs[i] or 1.0
+                out.append((raw - self.means[i]) / denom)
+            elif mode == PREP_NORM:
+                denom = self.ranges[i] or 1.0
+                out.append((raw - self.mins[i]) / denom)
+            else:
+                out.append(raw)
+        return out
+
+    def transform_rows(self, rows: List[List[float]], names: List[str]) -> List[List[float]]:
+        index = {name: i for i, name in enumerate(names)}
+        scaled = []
+        for row in rows:
+            sample = {name: float(row[index[name]]) for name in self.features}
+            values = self.transform_row(sample)
+            if values is None:
+                raise ValueError("scaled row is missing a feature")
+            scaled.append(values)
+        return scaled
+
+    def to_dict(self) -> dict:
+        return {
+            "modes": self.modes,
+            "features": self.features,
+            "kept_modes": self.kept_modes,
+            "means": self.means,
+            "std_devs": self.std_devs,
+            "mins": self.mins,
+            "ranges": self.ranges,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict) -> "ColumnScaler":
+        scaler = cls(payload.get("modes"))
+        scaler.features = list(payload.get("features") or [])
+        scaler.kept_modes = [int(m) for m in payload.get("kept_modes") or []]
+        scaler.means = [float(x) for x in payload.get("means") or []]
+        scaler.std_devs = [float(x) for x in payload.get("std_devs") or []]
+        scaler.mins = [float(x) for x in payload.get("mins") or []]
+        scaler.ranges = [float(x) for x in payload.get("ranges") or []]
+        return scaler
+
+    def summary(self) -> dict:
+        return {
+            "features": list(self.features),
+            "dropped": [name for name, mode in self.modes.items() if mode == PREP_DROP],
+            "modes": {
+                name: MODE_NAMES.get(mode, str(mode))
+                for name, mode in zip(self.features, self.kept_modes)
+            },
+            "means": [round(x, 4) for x in self.means],
+            "std_devs": [round(x, 4) for x in self.std_devs],
+            "mins": [round(x, 4) for x in self.mins],
+            "ranges": [round(x, 4) for x in self.ranges],
+        }
+
 
 class SmellClassifier:
     def __init__(self, settings: Settings):
@@ -110,6 +248,7 @@ class SmellClassifier:
         self.source_rows = 0
         self.source_classes: Dict[str, int] = {}
         self.backend = "pending"
+        self.scaler: Optional[ColumnScaler] = None
 
         # Load off the main thread — importing sklearn/joblib on Windows can
         # sit silent for a minute and looks like the app is frozen.
@@ -126,11 +265,17 @@ class SmellClassifier:
                 self.features = payload.get("features") or self.features
                 self.metrics = payload.get("metrics")
                 self.last_trained_at = payload.get("trained_at")
+                scaler_payload = payload.get("scaler")
+                self.scaler = ColumnScaler.from_dict(scaler_payload) if scaler_payload else None
             else:
                 self.model = payload
-            self.ready = self.model is not None
+                self.scaler = None
+            # Old pickles have no scaler; leave them unloaded so startup retrains.
+            self.ready = self.model is not None and self.scaler is not None
             if self.ready:
                 self.backend = type(self.model).__name__
+                if self.scaler.features:
+                    self.features = list(self.scaler.features)
         except Exception as exc:
             # A RandomForest pickle cannot be loaded if sklearn DLLs are blocked.
             self.ready = False
@@ -145,6 +290,7 @@ class SmellClassifier:
                 "features": self.features,
                 "metrics": self.metrics,
                 "trained_at": self.last_trained_at,
+                "scaler": self.scaler.to_dict() if self.scaler else None,
             },
             self.model_path,
         )
@@ -208,18 +354,18 @@ class SmellClassifier:
 
     def _prepare(self, raw):
         if raw is None or raw.empty or "item" not in raw.columns:
-            return None
-        features = [f for f in self.features if f in raw.columns]
+            return None, []
+        base = list(self.settings.field_names) or list(DEFAULT_FEATURES)
+        features = [name for name in base if name in raw.columns]
         if len(features) < 3:
-            return None
+            return None, []
         frame = raw[features + ["item"]].copy()
         frame["item"] = frame["item"].astype(str).str.strip()
         frame = frame[frame["item"] != ""]
         frame = frame.dropna()
         if frame.empty:
-            return None
-        self.features = features
-        return frame
+            return None, []
+        return frame, features
 
     # -- train / predict ---------------------------------------------------
     def train(self) -> dict:
@@ -241,10 +387,11 @@ class SmellClassifier:
         influx_df = self._load_influx()
         parts = [p for p in (csv_df, influx_df) if p is not None and not p.empty]
         raw = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-        frame = self._prepare(raw)
+        frame, candidates = self._prepare(raw)
         if frame is None:
             self.ready = False
             self.model = None
+            self.scaler = None
             self.source_rows = 0
             self.source_classes = {}
             self.last_error = "no labelled samples yet — record at least two different smells"
@@ -257,6 +404,7 @@ class SmellClassifier:
         if len(counts) < MIN_CLASSES:
             self.ready = False
             self.model = None
+            self.scaler = None
             self.last_error = (
                 f"need at least {MIN_CLASSES} different labels to train "
                 f"(have {len(counts)}: {', '.join(counts)})"
@@ -265,11 +413,22 @@ class SmellClassifier:
         if len(frame) < MIN_SAMPLES:
             self.ready = False
             self.model = None
+            self.scaler = None
             self.last_error = f"need at least {MIN_SAMPLES} labelled samples (have {len(frame)})"
             return self.status()
 
         y = frame["item"].astype(str).tolist()
-        X = _rows(frame, self.features)
+        X_raw = _rows(frame, candidates)
+        scaler = ColumnScaler()
+        scaler.fit(X_raw, candidates)
+        if len(scaler.features) < 3:
+            self.ready = False
+            self.model = None
+            self.scaler = None
+            self.last_error = "not enough sensor channels left after scaling / drop"
+            return self.status()
+        X = scaler.transform_rows(X_raw, candidates)
+        features = list(scaler.features)
         n = len(X)
         split = max(1, int(n * 0.2))
         X_test, y_test = X[:split], y[:split]
@@ -282,14 +441,15 @@ class SmellClassifier:
         importances = {}
         if sklearn:
             RandomForestClassifier, classification_report, train_test_split = sklearn
-            y_series = frame["item"]
+            scaled_frame = pd.DataFrame(X, columns=features)
+            y_series = frame["item"].astype(str)
             try:
                 stratify = y_series if y_series.value_counts().min() >= 2 else None
                 X_tr, X_te, y_tr, y_te = train_test_split(
-                    frame[self.features], y_series, test_size=0.2, random_state=42, stratify=stratify
+                    scaled_frame, y_series, test_size=0.2, random_state=42, stratify=stratify
                 )
             except ValueError:
-                X_tr, X_te, y_tr, y_te = frame[self.features], frame[self.features], y_series, y_series
+                X_tr, X_te, y_tr, y_te = scaled_frame, scaled_frame, y_series, y_series
             model = RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=1)
             model.fit(X_tr, y_tr)
             y_pred = model.predict(X_te)
@@ -298,7 +458,7 @@ class SmellClassifier:
             if hasattr(model, "feature_importances_"):
                 importances = {
                     name: round(float(score), 4)
-                    for name, score in zip(self.features, model.feature_importances_)
+                    for name, score in zip(features, model.feature_importances_)
                 }
             backend = "random_forest"
         else:
@@ -310,6 +470,8 @@ class SmellClassifier:
 
         with self._lock:
             self.model = model
+            self.features = features
+            self.scaler = scaler
             self.backend = backend
             self.ready = True
             self.last_trained_at = time.time()
@@ -320,8 +482,9 @@ class SmellClassifier:
                 "accuracy": accuracy,
                 "report": report,
                 "importances": importances,
-                "features": list(self.features),
+                "features": list(features),
                 "backend": backend,
+                "scaling": scaler.summary(),
                 "csv_rows": int(len(csv_df)) if csv_df is not None and not csv_df.empty else 0,
                 "influx_rows": int(len(influx_df)) if influx_df is not None and not influx_df.empty else 0,
             }
@@ -352,12 +515,19 @@ class SmellClassifier:
             model = self.model
             features = list(self.features)
             ready = self.ready
+            scaler = self.scaler
         if not ready or model is None:
             return None
-        row = {name: sample.get(name) for name in features}
-        if any(value is None for value in row.values()):
-            return None
-        values = [[row[name] for name in features]]
+        if scaler is not None:
+            scaled = scaler.transform_row(sample)
+            if scaled is None:
+                return None
+            values = [scaled]
+        else:
+            row = {name: sample.get(name) for name in features}
+            if any(value is None for value in row.values()):
+                return None
+            values = [[row[name] for name in features]]
         try:
             if hasattr(model, "predict_proba") and not isinstance(model, NearestCentroid):
                 frame = _pandas().DataFrame(values, columns=features)
