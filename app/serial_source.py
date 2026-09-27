@@ -2,6 +2,7 @@
 
 import logging
 import math
+import queue
 import random
 import threading
 import time
@@ -105,9 +106,20 @@ class SerialSource(threading.Thread):
         self.on_raw = on_raw
         self.on_status = on_status
         self._stop = threading.Event()
+        self._out: "queue.Queue[str]" = queue.Queue(maxsize=32)
 
     def stop(self) -> None:
         self._stop.set()
+
+    def write_line(self, line: str) -> bool:
+        """Queue a command for the Wio (LCD / PRED). Flushed on the read thread."""
+        if self._stop.is_set():
+            return False
+        try:
+            self._out.put_nowait(str(line).rstrip("\r\n"))
+            return True
+        except queue.Full:
+            return False
 
     def run(self) -> None:
         while not self._stop.is_set():
@@ -126,11 +138,31 @@ class SerialSource(threading.Thread):
                 self._stop.wait(3)
             finally:
                 if handle and handle.is_open:
+                    try:
+                        self._flush_writes(handle)
+                        handle.write(b"LCD,off\n")
+                    except (serial.SerialException, OSError):
+                        pass
                     handle.close()
         self.on_status("stopped", None)
 
+    def _flush_writes(self, handle: serial.Serial) -> None:
+        while True:
+            try:
+                line = self._out.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                handle.write((line + "\n").encode("utf-8"))
+            except (serial.SerialException, OSError) as exc:
+                log.warning("serial write failed: %s", exc)
+                return
+
     def _read_loop(self, handle: serial.Serial) -> None:
-        while not self._stop.is_set():
+        while True:
+            self._flush_writes(handle)
+            if self._stop.is_set():
+                break
             raw = handle.readline()
             if not raw:
                 continue
@@ -143,6 +175,8 @@ class SerialSource(threading.Thread):
     def _handle_line(self, line: str) -> None:
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 2:
+            return
+        if parts[0] in ("LCD", "PRED"):
             return
         if _looks_like_header(parts):
             self.columns = parts
@@ -179,6 +213,9 @@ class SimulatedSource(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
+
+    def write_line(self, line: str) -> bool:
+        return False
 
     def run(self) -> None:
         self.on_status("simulated", None)

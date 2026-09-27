@@ -59,5 +59,12 @@ class Settings:
             f"&precision={self.influx_precision}"
         )
 
+    @property
+    def delete_url(self) -> str:
+        from urllib.parse import urlencode
+
+        query = urlencode({"org": self.influx_org, "bucket": self.influx_bucket})
+        return f"{self.influx_url}/api/v2/delete?{query}"
+
 
 settings = Settings()

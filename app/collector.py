@@ -81,6 +81,9 @@ class Collector:
         self._csv_writer: Optional[csv.writer] = None
         self.predict_fn: Optional[Callable[[Dict[str, float]], Optional[dict]]] = None
         self.on_session_end: Optional[Callable[[Session], None]] = None
+        self.device_write: Optional[Callable[[str], bool]] = None
+        self.lcd_enabled = False
+        self._last_lcd_line = ""
 
     # -- label & session control ------------------------------------------
     def set_label(self, item: str, notes: Optional[str] = None) -> None:
@@ -168,6 +171,8 @@ class Collector:
                 log.warning("skipping sample: %s", exc)
 
         prediction = self.predict_fn(sample) if self.predict_fn else None
+        if self.lcd_enabled:
+            self.push_lcd_prediction(prediction)
 
         if self.broadcast:
             self.broadcast(
@@ -197,8 +202,35 @@ class Collector:
         with self._lock:
             self.source_state = state
             self.source_error = error
+        if state == "connected" and self.lcd_enabled:
+            self._sync_lcd()
         if self.broadcast:
             self.broadcast({"type": "status", "state": state, "error": error})
+
+    def set_lcd(self, enabled: bool) -> dict:
+        self.lcd_enabled = bool(enabled)
+        self._last_lcd_line = ""
+        sent = self._sync_lcd()
+        return {"enabled": self.lcd_enabled, "sent": sent}
+
+    def _sync_lcd(self) -> bool:
+        if not self.device_write:
+            return False
+        return bool(self.device_write("LCD,on" if self.lcd_enabled else "LCD,off"))
+
+    def push_lcd_prediction(self, prediction: Optional[dict]) -> bool:
+        if not self.lcd_enabled or not self.device_write:
+            return False
+        if prediction and prediction.get("item"):
+            item = str(prediction["item"]).replace(",", " ").replace("\n", " ")[:40]
+            conf = float(prediction.get("confidence") or 0)
+            line = f"PRED,{item},{conf:.1f}"
+        else:
+            line = "PRED,listening,0"
+        if line == self._last_lcd_line:
+            return True
+        self._last_lcd_line = line
+        return bool(self.device_write(line))
 
     # -- CSV archive -------------------------------------------------------
     def _open_csv(self, session: Session) -> None:
@@ -254,6 +286,7 @@ class Collector:
                 "measurement": self.settings.influx_measurement,
                 "int_fields": self.settings.int_fields,
                 "raw_tail": self.raw_tail[-15:],
+                "lcd": {"enabled": self.lcd_enabled},
             }
 
     def list_recordings(self) -> List[dict]:
@@ -325,8 +358,16 @@ class Collector:
                 current = os.path.abspath(self.session.csv_path)
                 if os.path.abspath(path) == current:
                     raise ValueError("cannot delete the session that is recording now — stop it first")
+        item, session_id, _ = self._inspect_csv(path, os.path.basename(path))
+        influx = self.influx.delete_session(session_id)
         os.remove(path)
-        return {"deleted": os.path.basename(path), "kind": "session"}
+        return {
+            "deleted": os.path.basename(path),
+            "kind": "session",
+            "item": item,
+            "session": session_id,
+            "influx": influx,
+        }
 
     def delete_item(self, item: str) -> dict:
         label = (item or "").strip()
@@ -335,16 +376,22 @@ class Collector:
         with self._lock:
             if self.session and self.session.item == label:
                 raise ValueError("cannot delete the item that is recording now — stop it first")
+        matches = [row for row in self.list_recordings() if row["item"] == label]
+        influx = self.influx.delete_item(label)
         removed = []
-        for row in self.list_recordings():
-            if row["item"] != label:
-                continue
+        for row in matches:
             path = os.path.join(self.settings.data_dir, row["file"])
             os.remove(path)
             removed.append(row["file"])
-        if not removed:
+        if not removed and not influx.get("ok"):
             raise FileNotFoundError(label)
-        return {"deleted": removed, "item": label, "kind": "item", "count": len(removed)}
+        return {
+            "deleted": removed,
+            "item": label,
+            "kind": "item",
+            "count": len(removed),
+            "influx": influx,
+        }
 
     def recording_path(self, filename: str) -> str:
         safe = os.path.basename(filename)

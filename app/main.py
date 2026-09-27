@@ -61,9 +61,12 @@ async def _fanout() -> None:
 def _stop_source() -> None:
     global _source
     if _source:
+        if hasattr(_source, "write_line"):
+            _source.write_line("LCD,off")
         _source.stop()
         _source.join(timeout=3)
         _source = None
+    collector.device_write = None
 
 
 def _guarded(generation: int):
@@ -125,7 +128,10 @@ def _start_source(mode: str, port: Optional[str] = None) -> None:
             on_raw,
             on_status,
         )
+    collector.device_write = getattr(_source, "write_line", None)
     _source.start()
+    if collector.lcd_enabled:
+        collector._sync_lcd()
 
 
 @asynccontextmanager
@@ -195,6 +201,10 @@ class DeleteItemBody(BaseModel):
     name: str
 
 
+class LcdBody(BaseModel):
+    enabled: bool
+
+
 @app.get("/api/status")
 def get_status():
     payload = collector.status()
@@ -220,6 +230,14 @@ def post_source(body: SourceBody):
 def post_label(body: LabelBody):
     collector.set_label(body.item, body.notes)
     return collector.status()
+
+
+@app.post("/api/lcd")
+def post_lcd(body: LcdBody):
+    result = collector.set_lcd(body.enabled)
+    if body.enabled:
+        collector.push_lcd_prediction(classifier.last_prediction)
+    return result
 
 
 @app.post("/api/record/start")
@@ -338,7 +356,10 @@ app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(WEB_DIR, "index.html"))
+    return FileResponse(
+        os.path.join(WEB_DIR, "index.html"),
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 def cli() -> None:

@@ -398,7 +398,7 @@ async function showPreview(filename, item) {
 
 async function deleteSession(filename, item) {
   if (!filename) return;
-  if (!confirm(`Delete this session${item ? ` for “${item}”` : ""}? It will be removed from training.`)) return;
+  if (!confirm(`Delete this session${item ? ` for “${item}”` : ""}? Local CSV and matching InfluxDB points (session tag) will be removed.`)) return;
   const resp = await fetch("/api/delete/recording", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -408,6 +408,9 @@ async function deleteSession(filename, item) {
   if (!resp.ok) {
     alert(body.detail || "Could not delete session");
     return;
+  }
+  if (body.influx && body.influx.error) {
+    alert(`Removed locally. InfluxDB delete failed: ${body.influx.error}`);
   }
   if (selectedFile === filename) {
     selectedFile = null;
@@ -423,7 +426,7 @@ async function deleteSession(filename, item) {
 
 async function deleteItem(item) {
   if (!item) return;
-  if (!confirm(`Delete ALL sessions for “${item}”? This item will leave the training set.`)) return;
+  if (!confirm(`Delete ALL sessions for “${item}”? Local CSVs and InfluxDB points with this item tag will be removed.`)) return;
   const resp = await fetch("/api/delete/item", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -433,6 +436,9 @@ async function deleteItem(item) {
   if (!resp.ok) {
     alert(body.detail || "Could not delete item");
     return;
+  }
+  if (body.influx && body.influx.error) {
+    alert(`Removed locally. InfluxDB delete failed: ${body.influx.error}`);
   }
   selectedFile = null;
   document.getElementById("preview-title").textContent = "Select a recording";
@@ -567,6 +573,16 @@ function connect() {
   setInterval(() => ws.readyState === WebSocket.OPEN && ws.send("ping"), 20000);
 }
 
+let currentTab = "";
+
+function setWioLcd(enabled) {
+  fetch("/api/lcd", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  }).catch(() => {});
+}
+
 function showTab(name) {
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === name);
@@ -580,11 +596,18 @@ function showTab(name) {
     Object.values(charts).forEach((chart) => chart.resize());
   }
   if (name === "dataset") refreshRecordings();
+  if (name === "classify" && currentTab !== "classify") setWioLcd(true);
+  if (name !== "classify" && currentTab === "classify") setWioLcd(false);
+  currentTab = name;
   history.replaceState(null, "", `#${name}`);
 }
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => showTab(btn.dataset.tab));
+});
+
+window.addEventListener("pagehide", () => {
+  if (currentTab === "classify") setWioLcd(false);
 });
 
 document.getElementById("graph-sensor").addEventListener("click", () => setChartMode("sensor"));

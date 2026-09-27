@@ -11,6 +11,7 @@ import os
 import queue
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional
 
 import requests
@@ -20,6 +21,18 @@ from .config import Settings
 log = logging.getLogger(__name__)
 
 PRECISION_DIVISOR = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
+
+
+def escape_predicate_value(value: str) -> str:
+    """Escape a tag/measurement value for the InfluxDB v2 delete predicate."""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def tag_predicate(measurement: str, tag: str, value: str) -> str:
+    return (
+        f'_measurement="{escape_predicate_value(measurement)}" '
+        f'AND {tag}="{escape_predicate_value(value)}"'
+    )
 
 
 def escape_key(value: str) -> str:
@@ -96,6 +109,57 @@ class InfluxWriter:
         except queue.Full:
             self.failed += 1
             self.last_error = "local queue full, dropping points"
+
+    def delete_session(self, session_id: str) -> dict:
+        session_id = (session_id or "").strip()
+        if not session_id:
+            return {"ok": False, "skipped": True, "reason": "no session id"}
+        return self.delete_predicate(
+            tag_predicate(self.settings.influx_measurement, "session", session_id)
+        )
+
+    def delete_item(self, item: str) -> dict:
+        item = (item or "").strip()
+        if not item:
+            return {"ok": False, "skipped": True, "reason": "no item"}
+        return self.delete_predicate(
+            tag_predicate(self.settings.influx_measurement, "item", item)
+        )
+
+    def delete_predicate(self, predicate: str) -> dict:
+        """POST /api/v2/delete for every point matching the tag predicate."""
+        if not self.enabled:
+            return {"ok": False, "skipped": True, "reason": "influx not configured"}
+        start, stop = self._delete_window()
+        payload = {"start": start, "stop": stop, "predicate": predicate}
+        headers = {
+            "Authorization": f"Token {self.settings.influx_token}",
+            "Content-Type": "application/json",
+        }
+        try:
+            resp = self._session.post(
+                self.settings.delete_url, json=payload, headers=headers, timeout=30
+            )
+        except requests.RequestException as exc:
+            self.last_error = f"delete {type(exc).__name__}: {exc}"
+            log.error("influx delete failed: %s", self.last_error)
+            return {"ok": False, "error": self.last_error, "predicate": predicate}
+        if resp.status_code in (200, 204):
+            log.info("influx delete ok (%s)", predicate)
+            return {"ok": True, "predicate": predicate, "start": start, "stop": stop}
+        self.last_error = f"delete HTTP {resp.status_code}: {resp.text[:300]}"
+        log.error("influx delete failed: %s", self.last_error)
+        return {"ok": False, "error": self.last_error, "predicate": predicate}
+
+    @staticmethod
+    def _delete_window() -> tuple:
+        now = datetime.now(timezone.utc)
+        start = now - timedelta(days=3650)
+        stop = now + timedelta(days=1)
+        return (
+            start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            stop.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
 
     def status(self) -> dict:
         return {
