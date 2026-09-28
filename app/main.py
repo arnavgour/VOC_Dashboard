@@ -146,7 +146,10 @@ async def lifespan(app: FastAPI):
             {"type": "session", "session": None, "recording": False, "stopped": session.as_dict()}
         )
         if session.samples > 0:
-            classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
+            classifier.train_async(
+                lambda status: _broadcast_from_thread({"type": "model", "model": status}),
+                version=session.version or None,
+            )
 
     collector.on_session_end = _on_session_end
 
@@ -186,6 +189,11 @@ class RecordBody(BaseModel):
     item: Optional[str] = None
     notes: Optional[str] = None
     duration_s: Optional[float] = None
+    version: Optional[str] = None
+
+
+class TrainBody(BaseModel):
+    version: Optional[str] = None
 
 
 class SourceBody(BaseModel):
@@ -243,7 +251,7 @@ def post_lcd(body: LcdBody):
 @app.post("/api/record/start")
 def post_record_start(body: RecordBody):
     try:
-        session = collector.start_session(body.item, body.notes, body.duration_s)
+        session = collector.start_session(body.item, body.notes, body.duration_s, body.version)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     log.info("recording '%s' -> %s", session.item, session.csv_path)
@@ -258,8 +266,8 @@ def post_record_stop():
 
 
 @app.get("/api/recordings")
-def get_recordings():
-    return collector.dataset_summary()
+def get_recordings(version: Optional[str] = None, unversioned: bool = False):
+    return collector.dataset_summary(version, unversioned)
 
 
 @app.get("/api/recordings/{filename}")
@@ -331,10 +339,15 @@ def get_model():
 
 
 @app.post("/api/model/train")
-def post_model_train():
-    status = classifier.train()
+def post_model_train(body: TrainBody = TrainBody()):
+    status = classifier.train(body.version)
     _broadcast_from_thread({"type": "model", "model": status})
     return status
+
+
+@app.get("/api/model/versions")
+def get_model_versions():
+    return {"versions": classifier.list_versions()}
 
 
 @app.websocket("/ws")

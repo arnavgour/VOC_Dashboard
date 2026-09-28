@@ -310,14 +310,31 @@ function renderModel(model) {
     <div><dt>Samples</dt><dd>${m.samples ?? 0}</dd></div>
     <div><dt>Classes</dt><dd>${classes}</dd></div>
     <div><dt>Accuracy</dt><dd>${m.accuracy != null ? (m.accuracy * 100).toFixed(1) + "%" : "—"}</dd></div>
+    <div><dt>Version</dt><dd>${esc(model.trained_version || "All data")}</dd></div>
     <div><dt>Scale</dt><dd>${esc(scaleLabel)}</dd></div>
     <div><dt>Dropped</dt><dd>${esc(dropped)}</dd></div>
   `;
 }
 
 async function refreshRecordings() {
-  const data = await (await fetch("/api/recordings")).json();
+  const versionSelect = document.getElementById("dataset-version");
+  const selectedVersion = versionSelect.value;
+  const query = selectedVersion === "__unversioned__"
+    ? "?unversioned=true"
+    : selectedVersion ? `?version=${encodeURIComponent(selectedVersion)}` : "";
+  const data = await (await fetch(`/api/recordings${query}`)).json();
   const rows = data.recordings || data;
+  versionSelect.innerHTML = "";
+  versionSelect.appendChild(new Option("All versions", ""));
+  (data.versions || []).forEach((version) => {
+    versionSelect.appendChild(new Option(version, version));
+  });
+  if (data.has_unversioned) {
+    versionSelect.appendChild(new Option("Unversioned", "__unversioned__"));
+  }
+  if ([...versionSelect.options].some((option) => option.value === selectedVersion)) {
+    versionSelect.value = selectedVersion;
+  }
   const body = document.getElementById("recordings");
   body.innerHTML = "";
   const items = new Set();
@@ -329,6 +346,7 @@ async function refreshRecordings() {
     tr.innerHTML = `
       <td>${esc(r.item)}</td>
       <td>${esc(r.session || "—")}</td>
+      <td>${esc(r.version || "Unversioned")}</td>
       <td>${r.samples ?? "—"}</td>
       <td>${((r.size || 0) / 1024).toFixed(1)} kB</td>
       <td>${r.modified ? new Date(r.modified * 1000).toLocaleString() : "—"}</td>
@@ -353,8 +371,8 @@ async function refreshRecordings() {
 
   const summary = document.getElementById("library-summary");
   summary.textContent = rows.length
-    ? `${data.total_recordings || rows.length} recordings · ${data.total_samples || 0} labelled samples`
-    : "No recordings yet";
+    ? `${data.total_recordings ?? rows.length} recordings · ${data.total_samples ?? 0} labelled samples`
+    : selectedVersion ? "No recordings for this version" : "No recordings yet";
 
   const chips = document.getElementById("class-chips");
   chips.innerHTML = "";
@@ -367,6 +385,25 @@ async function refreshRecordings() {
   chips.querySelectorAll("[data-del-item]").forEach((btn) => {
     btn.addEventListener("click", () => deleteItem(btn.dataset.delItem));
   });
+}
+
+document.getElementById("dataset-version").addEventListener("change", refreshRecordings);
+
+async function refreshVersions() {
+  const select = document.getElementById("train-version");
+  const selected = select.value;
+  try {
+    const response = await fetch("/api/model/versions");
+    const data = await response.json();
+    const versions = data.versions || [];
+    select.innerHTML = "";
+    select.appendChild(new Option(versions.length ? "All versions" : "All data (no versions found)", ""));
+    versions.forEach((version) => select.appendChild(new Option(version, version)));
+    if (versions.includes(selected)) select.value = selected;
+  } catch {
+    select.innerHTML = "";
+    select.appendChild(new Option("All data (version list unavailable)", ""));
+  }
 }
 
 async function showPreview(filename, item) {
@@ -546,6 +583,7 @@ document.getElementById("btn-record").addEventListener("click", async () => {
     body: JSON.stringify({
       item,
       notes: document.getElementById("notes").value,
+      version: document.getElementById("version").value.trim() || null,
       duration_s: duration ? Number(duration) : null,
     }),
   });
@@ -555,7 +593,11 @@ document.getElementById("btn-record").addEventListener("click", async () => {
 document.getElementById("btn-train").addEventListener("click", async () => {
   document.getElementById("pill-model").textContent = "Train";
   document.getElementById("pill-model").className = "stat warn";
-  const status = await (await fetch("/api/model/train", { method: "POST" })).json();
+  const status = await (await fetch("/api/model/train", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ version: document.getElementById("train-version").value || null }),
+  })).json();
   renderModel(status);
 });
 
@@ -596,6 +638,7 @@ function showTab(name) {
     Object.values(charts).forEach((chart) => chart.resize());
   }
   if (name === "dataset") refreshRecordings();
+  if (name === "classify") refreshVersions();
   if (name === "classify" && currentTab !== "classify") setWioLcd(true);
   if (name !== "classify" && currentTab === "classify") setWioLcd(false);
   currentTab = name;

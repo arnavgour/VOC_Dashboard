@@ -5,6 +5,7 @@ stops). If InfluxDB is configured, those points are merged in as well so a
 bucket filled from another machine still trains the same model.
 """
 
+import json
 import logging
 import os
 import threading
@@ -249,6 +250,7 @@ class SmellClassifier:
         self.source_classes: Dict[str, int] = {}
         self.backend = "pending"
         self.scaler: Optional[ColumnScaler] = None
+        self.trained_version: Optional[str] = None
 
         # Load off the main thread — importing sklearn/joblib on Windows can
         # sit silent for a minute and looks like the app is frozen.
@@ -265,6 +267,7 @@ class SmellClassifier:
                 self.features = payload.get("features") or self.features
                 self.metrics = payload.get("metrics")
                 self.last_trained_at = payload.get("trained_at")
+                self.trained_version = payload.get("trained_version")
                 scaler_payload = payload.get("scaler")
                 self.scaler = ColumnScaler.from_dict(scaler_payload) if scaler_payload else None
             else:
@@ -290,6 +293,7 @@ class SmellClassifier:
                 "features": self.features,
                 "metrics": self.metrics,
                 "trained_at": self.last_trained_at,
+                "trained_version": self.trained_version,
                 "scaler": self.scaler.to_dict() if self.scaler else None,
             },
             self.model_path,
@@ -316,7 +320,41 @@ class SmellClassifier:
             frames.append(frame)
         return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
-    def _load_influx(self):
+    def list_versions(self) -> List[str]:
+        if not self.settings.influx_configured:
+            return []
+        try:
+            from influxdb_client import InfluxDBClient
+        except ImportError:
+            return []
+
+        query = (
+            f'from(bucket: {json.dumps(self.settings.influx_bucket)})\n'
+            f"  |> range(start: -{self.settings.train_lookback})\n"
+            f'  |> filter(fn: (r) => r._measurement == {json.dumps(self.settings.influx_measurement)} and r._field == "version")\n'
+            '  |> keep(columns: ["_value"])\n'
+            '  |> distinct(column: "_value")\n'
+        )
+        try:
+            with InfluxDBClient(
+                url=self.settings.influx_url,
+                token=self.settings.influx_token,
+                org=self.settings.influx_org,
+                timeout=20_000,
+            ) as client:
+                result = client.query_api().query_data_frame(query)
+        except Exception as exc:
+            log.warning("influx version query failed: %s", exc)
+            return []
+
+        pd = _pandas()
+        if isinstance(result, list):
+            result = pd.concat(result, ignore_index=True) if result else pd.DataFrame()
+        if result is None or result.empty or "_value" not in result.columns:
+            return []
+        return sorted({str(value).strip() for value in result["_value"] if pd.notna(value) and str(value).strip()})
+
+    def _load_influx(self, version: Optional[str] = None):
         if not self.settings.influx_configured:
             return _pandas().DataFrame()
         try:
@@ -331,6 +369,8 @@ class SmellClassifier:
             f'  |> filter(fn: (r) => r._measurement == "{self.settings.influx_measurement}")\n'
             f'  |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
         )
+        if version:
+            query += f"  |> filter(fn: (r) => r.version == {json.dumps(version)})\n"
         try:
             with InfluxDBClient(
                 url=self.settings.influx_url,
@@ -352,9 +392,16 @@ class SmellClassifier:
             return _pandas().DataFrame()
         return result
 
-    def _prepare(self, raw):
+    def _prepare(self, raw, version: Optional[str] = None):
         if raw is None or raw.empty or "item" not in raw.columns:
             return None, []
+        if version:
+            if "version" not in raw.columns:
+                return None, []
+            version_values = raw["version"].fillna("").astype(str).str.strip()
+            raw = raw[version_values == version]
+            if raw.empty:
+                return None, []
         base = list(self.settings.field_names) or list(DEFAULT_FEATURES)
         features = [name for name in base if name in raw.columns]
         if len(features) < 3:
@@ -368,7 +415,7 @@ class SmellClassifier:
         return frame, features
 
     # -- train / predict ---------------------------------------------------
-    def train(self) -> dict:
+    def train(self, version: Optional[str] = None) -> dict:
         with self._lock:
             if self.training:
                 return self.status()
@@ -376,24 +423,25 @@ class SmellClassifier:
             self.last_error = None
 
         try:
-            return self._train_unlocked()
+            return self._train_unlocked(version)
         finally:
             with self._lock:
                 self.training = False
 
-    def _train_unlocked(self) -> dict:
+    def _train_unlocked(self, version: Optional[str] = None) -> dict:
         pd = _pandas()
         csv_df = self._load_csv()
-        influx_df = self._load_influx()
+        influx_df = self._load_influx(version)
         parts = [p for p in (csv_df, influx_df) if p is not None and not p.empty]
         raw = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-        frame, candidates = self._prepare(raw)
+        frame, candidates = self._prepare(raw, version)
         if frame is None:
             self.ready = False
             self.model = None
             self.scaler = None
             self.source_rows = 0
             self.source_classes = {}
+            self.trained_version = version
             self.last_error = "no labelled samples yet — record at least two different smells"
             return self.status()
 
@@ -475,6 +523,7 @@ class SmellClassifier:
             self.backend = backend
             self.ready = True
             self.last_trained_at = time.time()
+            self.trained_version = version
             self.last_error = None
             self.metrics = {
                 "samples": self.source_rows,
@@ -502,9 +551,12 @@ class SmellClassifier:
         )
         return self.status()
 
-    def train_async(self, on_done: Optional[Callable[[dict], None]] = None) -> None:
+    def train_async(
+        self, on_done: Optional[Callable[[dict], None]] = None,
+        version: Optional[str] = None,
+    ) -> None:
         def run() -> None:
-            result = self.train()
+            result = self.train(version)
             if on_done:
                 on_done(result)
 
@@ -570,4 +622,5 @@ class SmellClassifier:
                 "model_path": self.model_path if self.ready else None,
                 "features": list(self.features),
                 "backend": self.backend,
+                "trained_version": self.trained_version,
             }

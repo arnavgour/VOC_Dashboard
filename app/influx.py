@@ -12,7 +12,7 @@ import queue
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Union
 
 import requests
 
@@ -43,7 +43,7 @@ def escape_key(value: str) -> str:
 def build_line(
     measurement: str,
     tags: Dict[str, str],
-    fields: Dict[str, float],
+    fields: Dict[str, Union[float, str]],
     int_fields: Iterable[str],
     timestamp_ns: int,
     precision: str = "ns",
@@ -60,7 +60,10 @@ def build_line(
     for name, value in fields.items():
         if value is None:
             continue
-        if name in int_fields:
+        if isinstance(value, str):
+            escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+            parts.append(f'{escape_key(name)}="{escaped}"')
+        elif name in int_fields:
             parts.append(f"{escape_key(name)}={int(round(value))}i")
         else:
             parts.append(f"{escape_key(name)}={value}")

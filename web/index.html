@@ -51,6 +51,10 @@
             <span>Notes</span>
             <input id="notes" placeholder="optional">
           </label>
+          <label class="field">
+            <span>Version</span>
+            <input id="version" placeholder="optional, e.g. v1.2" autocomplete="off">
+          </label>
           <div class="capture-row">
             <label class="field compact">
               <span>Auto-stop</span>
@@ -90,6 +94,10 @@
           <h2>Classification</h2>
           <button id="btn-train" class="ghost">Retrain</button>
         </div>
+        <label class="field">
+          <span>Training version</span>
+          <select id="train-version"><option value="">All versions</option></select>
+        </label>
         <p class="hint">This tab turns the Wio Terminal LCD on and shows the live prediction.</p>
         <div id="pred-empty" class="pred-empty">
           Record at least two different smells on Capture. The model retrains when you stop.
@@ -110,6 +118,10 @@
           <h2>Saved data</h2>
           <p id="library-summary">No recordings yet</p>
         </div>
+        <label class="field compact">
+          <span>Filter version</span>
+          <select id="dataset-version"><option value="">All versions</option></select>
+        </label>
         <div id="class-chips" class="chips"></div>
         <div class="library-grid">
           <div class="table-wrap">
@@ -118,6 +130,7 @@
                 <tr>
                   <th>Item</th>
                   <th>Session</th>
+                  <th>Version</th>
                   <th>Samples</th>
                   <th>Size</th>
                   <th>Saved</th>

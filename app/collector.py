@@ -31,6 +31,7 @@ def slugify(label: str) -> str:
 class Session:
     item: str
     session_id: str
+    version: str = ""
     notes: str = ""
     started_at: float = field(default_factory=time.time)
     duration_s: Optional[float] = None
@@ -49,6 +50,7 @@ class Session:
         return {
             "item": self.item,
             "session_id": self.session_id,
+            "version": self.version,
             "notes": self.notes,
             "started_at": self.started_at,
             "elapsed_s": round(self.elapsed, 1),
@@ -99,7 +101,7 @@ class Collector:
 
     def start_session(
         self, item: Optional[str] = None, notes: Optional[str] = None,
-        duration_s: Optional[float] = None,
+        duration_s: Optional[float] = None, version: Optional[str] = None,
     ) -> Session:
         label = (item or self.item).strip()
         if not label:
@@ -113,6 +115,7 @@ class Collector:
             session = Session(
                 item=label,
                 session_id=time.strftime("%Y%m%d-%H%M%S"),
+                version=(version or "").strip(),
                 notes=self.notes,
                 duration_s=duration_s,
             )
@@ -157,11 +160,14 @@ class Collector:
 
         if tags:
             try:
+                fields = dict(sample)
+                if session.version:
+                    fields["version"] = session.version
                 self.influx.enqueue(
                     build_line(
                         self.settings.influx_measurement,
                         tags,
-                        sample,
+                        fields,
                         self.settings.int_fields,
                         timestamp_ns,
                         self.settings.influx_precision,
@@ -244,13 +250,13 @@ class Collector:
             self._csv_file = None
             return
         self._csv_writer = csv.writer(self._csv_file)
-        self._csv_writer.writerow(["timestamp_ns", "item", "session"] + self.columns)
+        self._csv_writer.writerow(["timestamp_ns", "item", "session", "version"] + self.columns)
         session.csv_path = path
 
     def _write_csv_row(self, timestamp_ns: int, session: Session, sample: Dict) -> None:
         if not self._csv_writer:
             return
-        row = [timestamp_ns, session.item, session.session_id]
+        row = [timestamp_ns, session.item, session.session_id, session.version]
         row += [sample.get(col, "") for col in self.columns]
         self._csv_writer.writerow(row)
         self._csv_file.flush()
@@ -299,12 +305,13 @@ class Collector:
                 continue
             path = os.path.join(directory, name)
             stat = os.stat(path)
-            item, session_id, samples = self._inspect_csv(path, name)
+            item, session_id, version, samples = self._inspect_csv(path, name)
             out.append(
                 {
                     "file": name,
                     "item": item,
                     "session": session_id,
+                    "version": version,
                     "samples": samples,
                     "size": stat.st_size,
                     "modified": stat.st_mtime,
@@ -312,8 +319,16 @@ class Collector:
             )
         return out
 
-    def dataset_summary(self) -> dict:
-        recordings = self.list_recordings()
+    def dataset_summary(self, version: Optional[str] = None, unversioned: bool = False) -> dict:
+        all_recordings = self.list_recordings()
+        versions = sorted({row["version"] for row in all_recordings if row["version"]})
+        has_unversioned = any(not row["version"] for row in all_recordings)
+        if unversioned:
+            recordings = [row for row in all_recordings if not row["version"]]
+        elif version is not None:
+            recordings = [row for row in all_recordings if row["version"] == version]
+        else:
+            recordings = all_recordings
         classes: Dict[str, dict] = {}
         for row in recordings:
             bucket = classes.setdefault(
@@ -325,6 +340,8 @@ class Collector:
             bucket["last_modified"] = max(bucket["last_modified"], row["modified"])
         return {
             "recordings": recordings,
+            "versions": versions,
+            "has_unversioned": has_unversioned,
             "classes": sorted(classes.values(), key=lambda c: c["samples"], reverse=True),
             "total_recordings": len(recordings),
             "total_samples": sum(r["samples"] for r in recordings),
@@ -358,7 +375,7 @@ class Collector:
                 current = os.path.abspath(self.session.csv_path)
                 if os.path.abspath(path) == current:
                     raise ValueError("cannot delete the session that is recording now — stop it first")
-        item, session_id, _ = self._inspect_csv(path, os.path.basename(path))
+        item, session_id, _, _ = self._inspect_csv(path, os.path.basename(path))
         influx = self.influx.delete_session(session_id)
         os.remove(path)
         return {
@@ -406,6 +423,7 @@ class Collector:
     def _inspect_csv(path: str, name: str) -> tuple:
         item = name.split(".")[0]
         session_id = name.split(".")[1] if name.count(".") >= 2 else ""
+        version = ""
         samples = 0
         try:
             with open(path, newline="", encoding="utf-8") as handle:
@@ -415,6 +433,7 @@ class Collector:
                     if samples == 1:
                         item = (row.get("item") or item).strip() or item
                         session_id = (row.get("session") or session_id).strip() or session_id
+                        version = (row.get("version") or "").strip()
         except OSError:
             pass
-        return item, session_id, samples
+        return item, session_id, version, samples
