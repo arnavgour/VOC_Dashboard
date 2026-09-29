@@ -62,11 +62,12 @@ def _stop_source() -> None:
     global _source
     if _source:
         if hasattr(_source, "write_line"):
-            _source.write_line("LCD,off")
+            _source.write_line("RELEASE")
+            _source.write_line("DISPLAY_OFF")
         _source.stop()
         _source.join(timeout=3)
         _source = None
-    collector.device_write = None
+    collector.bind_device_write(None)
 
 
 def _guarded(generation: int):
@@ -129,7 +130,7 @@ def _start_source(mode: str, port: Optional[str] = None) -> None:
             on_raw,
             on_status,
         )
-    collector.device_write = getattr(_source, "write_line", None)
+    collector.bind_device_write(getattr(_source, "write_line", None))
     _source.start()
     if collector.lcd_enabled:
         collector._sync_lcd()

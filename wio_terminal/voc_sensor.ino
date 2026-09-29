@@ -1,19 +1,18 @@
 /*
  * Flash THIS sketch onto the Wio Terminal (Arduino IDE → Seeed Wio Terminal).
  *
- * One firmware does both jobs:
- *   - USB CSV samples for the dashboard:  temp,humd,pres,co2,voc1,voc2,no2,eth,co
- *   - LCD commands from the PC (Classify tab / display.py)
+ * USB CSV for the dashboard:
+ *   temp,humd,pres,co2,voc1,voc2,no2,eth,co
  *
- *   LCD,on              screen on, "Listening"
- *   LCD,off             backlight off
- *   LCD,Hello World     show that text (display.py)
- *   PRED,coffee,87.3    dashboard prediction
- *   PRED,Arnav 87.3%    display.py prediction
+ * LCD protocol (same as lcd_control.py). Python owns USB, so do not open
+ * Serial Monitor or lcd_control.py while the dashboard is running.
  *
- * Do not flash a display-only sketch. Those reply "OK" and never send sensor CSV,
- * so the dashboard graphs stay empty. Close Arduino Serial Monitor and display.py
- * before starting the Python app — USB serial is exclusive.
+ *   DISPLAY_ON / DISPLAY_OFF   backlight
+ *   TAKEOVER / RELEASE         Python owns the screen
+ *   PING                       keep TAKEOVER alive (timeout ~5s without ping)
+ *   CLEAR                      blank
+ *   TEXT:<row 0-8>:<text>      ~26 chars
+ *   MSG:<text>                 13-char status line
  *
  * Replace readSensors() with your real Grove / BME / SGP / MiCS reads.
  */
@@ -24,12 +23,20 @@
 #define LCD_BACKLIGHT 72
 #endif
 
-const unsigned long SAMPLE_INTERVAL_MS = 500;  // 2 Hz
+const unsigned long SAMPLE_INTERVAL_MS = 500;
+const unsigned long PING_TIMEOUT_MS = 5000;
+const int TEXT_ROWS = 9;
+const int TEXT_COLS = 26;
+const int ROW_H = 24;
+const int ROW_X = 8;
+const int ROW_Y0 = 8;
 
 TFT_eSPI tft;
-bool lcdOn = false;
-String lastPredItem = "";
-float lastPredConf = -1;
+bool backlightOn = false;
+bool pythonOwned = false;
+unsigned long lastPing = 0;
+String screenLines[TEXT_ROWS];
+String lastMsg = "";
 
 struct Reading {
   float temp;
@@ -45,7 +52,6 @@ struct Reading {
 
 void readSensors(Reading &r) {
   // TODO: paste the sensor reads from your working VOC sketch here.
-  // Dummy values only prove that USB CSV and the LCD share one firmware.
   r.temp = 30.21;
   r.humd = 41.10;
   r.pres = 101.75;
@@ -58,117 +64,117 @@ void readSensors(Reading &r) {
 }
 
 void setBacklight(bool on) {
+  backlightOn = on;
   pinMode(LCD_BACKLIGHT, OUTPUT);
   digitalWrite(LCD_BACKLIGHT, on ? HIGH : LOW);
 }
 
-void drawClassify(const String &item, float conf) {
-  if (!lcdOn) return;
-  if (item == lastPredItem && fabs(conf - lastPredConf) < 0.05) return;
-  lastPredItem = item;
-  lastPredConf = conf;
-
-  tft.fillScreen(TFT_BLACK);
+void paintRow(int row) {
+  if (row < 0 || row >= TEXT_ROWS) return;
+  int y = ROW_Y0 + row * ROW_H;
+  tft.fillRect(0, y, 320, ROW_H, TFT_BLACK);
   tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(0x7BEF, TFT_BLACK);
-  tft.drawString("CLASSIFY", 12, 10, 2);
-
-  String label = item;
-  if (label.length() > 18) {
-    label = label.substring(0, 17) + ".";
-  }
-  tft.setTextDatum(MC_DATUM);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.drawString(label, 160, 100, 4);
+  tft.drawString(screenLines[row], ROW_X, y + 4, 2);
+}
 
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  if (conf > 0) {
-    tft.drawString(String(conf, 0) + "%", 160, 148, 4);
-    int bar = (int)constrain(conf * 2.8, 0.0, 280.0);
-    tft.drawRect(20, 200, 280, 16, 0x4208);
-    if (bar > 0) tft.fillRect(20, 200, bar, 16, TFT_CYAN);
+void paintAll() {
+  tft.fillScreen(TFT_BLACK);
+  for (int i = 0; i < TEXT_ROWS; i++) {
+    paintRow(i);
   }
 }
 
-void enableLcd() {
-  lcdOn = true;
-  lastPredItem = "";
-  lastPredConf = -1;
+void clearLines() {
+  for (int i = 0; i < TEXT_ROWS; i++) {
+    screenLines[i] = "";
+  }
+}
+
+void displayOn() {
   setBacklight(true);
 }
 
-void disableLcd() {
-  lcdOn = false;
-  lastPredItem = "";
-  lastPredConf = -1;
+void displayOff() {
+  pythonOwned = false;
+  lastMsg = "";
+  clearLines();
   tft.fillScreen(TFT_BLACK);
   setBacklight(false);
 }
 
-float parseConf(String token) {
-  token.trim();
-  token.replace("%", "");
-  return token.toFloat();
+void takeover() {
+  pythonOwned = true;
+  lastPing = millis();
+  setBacklight(true);
+  paintAll();
 }
 
-void handlePred(const String &payload) {
-  String item;
-  float conf = 0;
-  int comma = payload.lastIndexOf(',');
-  int space = payload.lastIndexOf(' ');
-  if (comma >= 0) {
-    item = payload.substring(0, comma);
-    conf = parseConf(payload.substring(comma + 1));
-  } else if (space >= 0) {
-    String maybe = payload.substring(space + 1);
-    maybe.trim();
-    maybe.replace("%", "");
-    bool numeric = maybe.length() && (isDigit(maybe.charAt(0)) || maybe.charAt(0) == '.');
-    if (numeric) {
-      item = payload.substring(0, space);
-      conf = maybe.toFloat();
-    } else {
-      item = payload;
-    }
-  } else {
-    item = payload;
+void release() {
+  pythonOwned = false;
+}
+
+void drawMsg(const String &text) {
+  lastMsg = text.substring(0, 13);
+  setBacklight(true);
+  tft.fillRect(0, 210, 320, 30, TFT_BLACK);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.drawString(lastMsg, 8, 216, 2);
+}
+
+void handleText(const String &line) {
+  int colon = line.indexOf(':', 5);
+  if (colon < 0) return;
+  int row = line.substring(5, colon).toInt();
+  if (row < 0 || row >= TEXT_ROWS) return;
+  String text = line.substring(colon + 1);
+  if (text.length() > TEXT_COLS) {
+    text = text.substring(0, TEXT_COLS);
   }
-  item.trim();
-  if (!lcdOn) enableLcd();
-  if (item.length() == 0) item = "Listening";
-  drawClassify(item, conf);
+  screenLines[row] = text;
+  if (pythonOwned) {
+    paintRow(row);
+  }
 }
 
 void handleCommand(const String &line) {
-  if (line == "LCD,on") {
-    enableLcd();
-    drawClassify("Listening", 0);
+  if (line == "DISPLAY_ON" || line == "LCD,on") {
+    displayOn();
     return;
   }
-  if (line == "LCD,off") {
-    disableLcd();
+  if (line == "DISPLAY_OFF" || line == "LCD,off") {
+    displayOff();
     return;
   }
-  if (line.startsWith("LCD,")) {
-    String text = line.substring(4);
-    text.trim();
-    if (text.length() == 0 || text == "on") {
-      enableLcd();
-      drawClassify("Listening", 0);
-      return;
+  if (line == "TAKEOVER") {
+    takeover();
+    return;
+  }
+  if (line == "RELEASE") {
+    release();
+    return;
+  }
+  if (line == "PING") {
+    lastPing = millis();
+    if (pythonOwned) setBacklight(true);
+    return;
+  }
+  if (line == "CLEAR") {
+    clearLines();
+    if (pythonOwned || backlightOn) {
+      tft.fillScreen(TFT_BLACK);
     }
-    if (text == "off") {
-      disableLcd();
-      return;
-    }
-    enableLcd();
-    drawClassify(text, 0);
     return;
   }
-  if (line.startsWith("PRED,")) {
-    handlePred(line.substring(5));
+  if (line.startsWith("TEXT:")) {
+    handleText(line);
+    return;
   }
-  // Never Serial.println("OK") — the dashboard would show OK instead of VOC CSV.
+  if (line.startsWith("MSG:")) {
+    drawMsg(line.substring(4));
+    return;
+  }
 }
 
 void pollSerial() {
@@ -178,7 +184,7 @@ void pollSerial() {
     if (c == '\n' || c == '\r') {
       if (buf.length()) handleCommand(buf);
       buf = "";
-    } else if (buf.length() < 96) {
+    } else if (buf.length() < 120) {
       buf += c;
     }
   }
@@ -201,6 +207,7 @@ void setup() {
   tft.setRotation(3);
   tft.fillScreen(TFT_BLACK);
   setBacklight(false);
+  clearLines();
 
   Serial.begin(115200);
   unsigned long t0 = millis();
@@ -213,6 +220,10 @@ void setup() {
 
 void loop() {
   pollSerial();
+
+  if (pythonOwned && (millis() - lastPing) > PING_TIMEOUT_MS) {
+    release();
+  }
 
   static unsigned long last = 0;
   unsigned long now = millis();

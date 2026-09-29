@@ -17,6 +17,7 @@ from typing import Callable, Dict, List, Optional
 
 from .config import Settings
 from .influx import InfluxWriter, build_line
+from .wio_lcd import PING_INTERVAL_S, WioLcd
 
 log = logging.getLogger(__name__)
 
@@ -94,8 +95,10 @@ class Collector:
         self.predict_fn: Optional[Callable[[Dict[str, float]], Optional[dict]]] = None
         self.on_session_end: Optional[Callable[[Session], None]] = None
         self.device_write: Optional[Callable[[str], bool]] = None
+        self.lcd = WioLcd()
         self.lcd_enabled = False
-        self._last_lcd_line = ""
+        self._lcd_ping_stop = threading.Event()
+        self._lcd_ping_thread: Optional[threading.Thread] = None
 
     # -- label & session control ------------------------------------------
     def set_label(self, item: str, notes: Optional[str] = None) -> None:
@@ -188,7 +191,7 @@ class Collector:
 
         prediction = self.predict_fn(sample) if self.predict_fn else None
         if self.lcd_enabled:
-            self.push_lcd_prediction(prediction)
+            self.lcd.show_prediction(prediction)
 
         if self.broadcast:
             self.broadcast(
@@ -223,30 +226,43 @@ class Collector:
         if self.broadcast:
             self.broadcast({"type": "status", "state": state, "error": error})
 
+    def bind_device_write(self, write_fn: Optional[Callable[[str], bool]]) -> None:
+        self.device_write = write_fn
+        self.lcd.bind(write_fn)
+
     def set_lcd(self, enabled: bool) -> dict:
         self.lcd_enabled = bool(enabled)
-        self._last_lcd_line = ""
         sent = self._sync_lcd()
         return {"enabled": self.lcd_enabled, "sent": sent}
 
     def _sync_lcd(self) -> bool:
-        if not self.device_write:
-            return False
-        return bool(self.device_write("LCD,on" if self.lcd_enabled else "LCD,off"))
+        if self.lcd_enabled:
+            sent = self.lcd.enable_classify()
+            self._start_lcd_ping()
+            return sent
+        self._stop_lcd_ping()
+        return self.lcd.disable()
 
     def push_lcd_prediction(self, prediction: Optional[dict]) -> bool:
-        if not self.lcd_enabled or not self.device_write:
+        if not self.lcd_enabled:
             return False
-        if prediction and prediction.get("item"):
-            item = str(prediction["item"]).replace(",", " ").replace("\n", " ")[:40]
-            conf = float(prediction.get("confidence") or 0)
-            line = f"PRED,{item},{conf:.1f}"
-        else:
-            line = "PRED,listening,0"
-        if line == self._last_lcd_line:
-            return True
-        self._last_lcd_line = line
-        return bool(self.device_write(line))
+        return self.lcd.show_prediction(prediction)
+
+    def _start_lcd_ping(self) -> None:
+        self._stop_lcd_ping()
+        self._lcd_ping_stop = threading.Event()
+
+        def run() -> None:
+            while not self._lcd_ping_stop.wait(PING_INTERVAL_S):
+                if self.lcd_enabled:
+                    self.lcd.ping()
+
+        self._lcd_ping_thread = threading.Thread(target=run, name="lcd-ping", daemon=True)
+        self._lcd_ping_thread.start()
+
+    def _stop_lcd_ping(self) -> None:
+        self._lcd_ping_stop.set()
+        self._lcd_ping_thread = None
 
     # -- CSV archive -------------------------------------------------------
     def _open_csv(self, session: Session) -> None:
@@ -302,7 +318,7 @@ class Collector:
                 "measurement": self.settings.influx_measurement,
                 "int_fields": self.settings.int_fields,
                 "raw_tail": self.raw_tail[-15:],
-                "lcd": {"enabled": self.lcd_enabled},
+                "lcd": {"enabled": self.lcd_enabled, "protocol": "takeover"},
             }
 
     def list_recordings(self) -> List[dict]:

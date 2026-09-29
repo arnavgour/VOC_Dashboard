@@ -128,7 +128,7 @@ class SerialSource(threading.Thread):
         self.on_raw = on_raw
         self.on_status = on_status
         self._stop = threading.Event()
-        self._out: "queue.Queue[str]" = queue.Queue(maxsize=32)
+        self._out: "queue.Queue[str]" = queue.Queue(maxsize=64)
         self._ack_count = 0
         self._sample_count = 0
 
@@ -136,7 +136,7 @@ class SerialSource(threading.Thread):
         self._stop.set()
 
     def write_line(self, line: str) -> bool:
-        """Queue a command for the Wio (LCD / PRED). Flushed on the read thread."""
+        """Queue a Wio LCD command. Flushed on the read thread."""
         if self._stop.is_set():
             return False
         try:
@@ -156,7 +156,7 @@ class SerialSource(threading.Thread):
                     write_timeout=1,
                 )
                 # Opening USB serial resets the Wio. Commands sent during boot
-                # are dropped (LCD,on never arrives). display.py waits 2s first.
+                # are dropped. lcd_control.py waits 2s first.
                 if self._stop.wait(WIO_SETTLE_S):
                     break
                 try:
@@ -175,7 +175,8 @@ class SerialSource(threading.Thread):
                 if handle and handle.is_open:
                     try:
                         self._flush_writes(handle)
-                        handle.write(b"LCD,off\n")
+                        handle.write(b"RELEASE\nDISPLAY_OFF\n")
+                        handle.flush()
                     except (serial.SerialException, OSError):
                         pass
                     handle.close()
@@ -189,6 +190,7 @@ class SerialSource(threading.Thread):
                 return
             try:
                 handle.write((line + "\n").encode("utf-8"))
+                handle.flush()
             except (serial.SerialException, OSError) as exc:
                 log.warning("serial write failed: %s", exc)
                 return
@@ -222,7 +224,9 @@ class SerialSource(threading.Thread):
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 2:
             return
-        if parts[0] in ("LCD", "PRED"):
+        if parts[0] in ("LCD", "PRED", "DISPLAY_ON", "DISPLAY_OFF", "TAKEOVER", "RELEASE", "PING", "CLEAR"):
+            return
+        if parts[0].startswith("TEXT") or parts[0].startswith("MSG"):
             return
         if _looks_like_header(parts):
             self.columns = parts
