@@ -3,13 +3,40 @@
 Local CSVs are the primary source (they are written immediately when a session
 is saved). If Supabase is configured, those points are merged in as well so a
 database filled from another machine still trains the same model.
+
+What this version does differently from the first one
+-----------------------------------------------------
+1. Honest evaluation. Rows recorded one second apart are almost identical, so a
+   random 80/20 row split puts near-copies of every test row into the training
+   set and reports ~100 % no matter what the model learned. Accuracy is now
+   measured out-of-fold with either
+     * session hold-out  (whole recording sessions are left out) when every
+       label has >= 2 sessions, or
+     * blocked time CV   (contiguous chunks of each session are left out, with
+       a purge gap around them) when a label has only one session.
+2. No environment fingerprint. Temperature / humidity / pressure identify the
+   *room and moment* of a recording, not the smell. They are excluded from the
+   features by default (see INCLUDE_ENVIRONMENT) and a probe reports how well
+   they would have "predicted" the label on their own.
+3. Better features. Gas channels are heavy-tailed (voc1 ranges 200..10000), so
+   they are log-transformed, and log-ratios between channels are added because
+   the *shape* of the gas mixture is less dependent on how hard someone blows.
+4. Duplicate rows that exist both in a local CSV and in Supabase are removed
+   before training (they used to be counted twice, and leaked across splits).
+5. Scaler statistics are fit on training folds only; class imbalance is handled
+   with balanced class weights; chronological ordering is parsed as real
+   timestamps instead of being compared as strings.
+6. The no-sklearn fallback is a diagonal-Gaussian centroid model with real
+   probabilities, and it is evaluated with the same protocol as the forest.
 """
 
 import logging
+import math
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from collections import Counter
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import Settings
 from .labels import unify_item_labels, unify_ranking
@@ -17,82 +44,51 @@ from .store import CloudStore
 
 log = logging.getLogger(__name__)
 
+MODEL_FORMAT = 2  # bump when the pickle layout / features change -> old pickles retrain
 
 def _pandas():
     import pandas as pd
     return pd
 
-
 def _joblib():
     import joblib
     return joblib
 
-
 def _try_sklearn():
-    """Return sklearn symbols, or None if Windows policy blocked the DLLs."""
+    """Return RandomForestClassifier, or None if Windows policy blocked the DLLs."""
     try:
         from sklearn.ensemble import RandomForestClassifier
-        from sklearn.metrics import classification_report
-        from sklearn.model_selection import train_test_split
-        return RandomForestClassifier, classification_report, train_test_split
+        return RandomForestClassifier
     except Exception as exc:
-        log.warning("sklearn unavailable (%s) — using nearest-centroid fallback", exc)
+        log.warning("sklearn unavailable (%s) — using Gaussian-centroid fallback", exc)
         return None
 
-
-class NearestCentroid:
-    """Tiny classifier that does not load sklearn's compiled tree DLLs.
-
-    Windows Application Control often blocks sklearn/tree/_criterion*.pyd.
-    Class means in pure Python still let live prediction work.
-    """
-
-    def __init__(self):
-        self.classes_ = []
-        self.centroids_ = []
-
-    def fit(self, X, y):
-        grouped = {}
-        for row, label in zip(X, y):
-            grouped.setdefault(str(label), []).append([float(v) for v in row])
-        self.classes_ = sorted(grouped)
-        self.centroids_ = []
-        for label in self.classes_:
-            rows = grouped[label]
-            n = len(rows)
-            width = len(rows[0])
-            self.centroids_.append([sum(r[i] for r in rows) / n for i in range(width)])
-        return self
-
-    def _distances(self, row):
-        dists = []
-        for center in self.centroids_:
-            dists.append(sum((a - b) ** 2 for a, b in zip(row, center)) ** 0.5)
-        return dists
-
-    def predict(self, X):
-        out = []
-        for row in X:
-            dists = self._distances([float(v) for v in row])
-            out.append(self.classes_[dists.index(min(dists))])
-        return out
-
-    def predict_proba(self, X):
-        out = []
-        for row in X:
-            dists = self._distances([float(v) for v in row])
-            inv = [1.0 / (d + 1e-9) for d in dists]
-            total = sum(inv) or 1.0
-            out.append([v / total for v in inv])
-        return out
-
-
-def _rows(frame, columns):
-    return frame[columns].astype(float).values.tolist()
-
+# ---------------------------------------------------------------------------
+# constants
+# ---------------------------------------------------------------------------
 DEFAULT_FEATURES = ["co", "co2", "eth", "humd", "no2", "pres", "temp", "voc1", "voc2"]
 MIN_CLASSES = 2
 MIN_SAMPLES = 8
+MIN_PER_CLASS = 8          # labels with fewer rows are left out (and reported)
+
+CV_FOLDS = 5
+CV_PURGE = 3               # rows removed around each test block (autocorrelation)
+
+# Temperature / humidity / pressure describe the room, not the smell.
+ENV_FIELDS = ("temp", "humd", "pres")
+INCLUDE_ENVIRONMENT = False
+
+GAS_CHANNELS = ("co", "co2", "eth", "no2", "voc1", "voc2")
+# log-ratios between channels: mixture "shape", less sensitive to blow strength
+RATIO_PAIRS = (("voc1", "co2"), ("co", "no2"), ("eth", "voc2"), ("no2", "co2"))
+
+RF_PARAMS = dict(
+    n_estimators=300,
+    min_samples_leaf=2,
+    class_weight="balanced_subsample",
+    random_state=42,
+    n_jobs=1,  # n_jobs>1 spawns processes; slow / blocked on locked-down Windows
+)
 
 PREP_DROP = -1
 PREP_NONE = 0
@@ -106,8 +102,8 @@ MODE_NAMES = {
     PREP_NORM: "normalize",
 }
 
-# Same choices as the ai-nose curation notebook: min-max normalize the
-# non-Gaussian sensor channels; drop pressure (weak smell signal, huge range).
+# Legacy per-raw-channel table (kept so other modules importing it still work).
+# The trainer itself now builds modes for the engineered feature names.
 DEFAULT_PREPROCESS = {
     "temp": PREP_NORM,
     "humd": PREP_NORM,
@@ -122,7 +118,6 @@ DEFAULT_PREPROCESS = {
 
 HUMAN_ENV_FIELDS = ("temp", "humd", "pres")
 
-
 def preprocess_modes(human_dataset: bool) -> Dict[str, int]:
     modes = dict(DEFAULT_PREPROCESS)
     if human_dataset:
@@ -130,6 +125,151 @@ def preprocess_modes(human_dataset: bool) -> Dict[str, int]:
             modes[name] = PREP_DROP
     return modes
 
+# ---------------------------------------------------------------------------
+# feature engineering (identical code path for training and live prediction)
+# ---------------------------------------------------------------------------
+def _num(value) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+def engineer_sample(sample: Dict[str, Any]) -> Dict[str, float]:
+    """Return the raw sample plus log_<channel> and ratio_<a>_<b> features."""
+    out: Dict[str, Any] = dict(sample)
+    logs: Dict[str, float] = {}
+    for name in GAS_CHANNELS:
+        value = _num(sample.get(name))
+        if value is not None:
+            logs[name] = math.log1p(max(value, 0.0))
+            out["log_" + name] = logs[name]
+    for a, b in RATIO_PAIRS:
+        if a in logs and b in logs:
+            out[f"ratio_{a}_{b}"] = logs[a] - logs[b]
+    return out
+
+def model_feature_names(base: List[str]) -> List[str]:
+    """Names of the engineered features the model trains on for these raw columns."""
+    present = set(base)
+    names: List[str] = []
+    for column in base:
+        if column in GAS_CHANNELS:
+            names.append("log_" + column)
+        elif column in ENV_FIELDS:
+            if INCLUDE_ENVIRONMENT:
+                names.append(column)
+        else:
+            names.append(column)
+    for a, b in RATIO_PAIRS:
+        if a in present and b in present:
+            names.append(f"ratio_{a}_{b}")
+    return names
+
+# ---------------------------------------------------------------------------
+# fallback classifier (pure Python, no compiled tree DLLs)
+# ---------------------------------------------------------------------------
+class NearestCentroid:
+    """Diagonal-Gaussian class model that does not load sklearn's tree DLLs.
+
+    Windows Application Control often blocks sklearn/tree/_criterion*.pyd.
+    Per-class means and variances in pure Python still let live prediction work
+    and give proper probabilities (softmax of the class log-likelihoods).
+    Name kept for pickle compatibility.
+    """
+
+    VAR_FLOOR = 0.05  # features arrive standardized; stops zero-variance classes
+
+    def __init__(self):
+        self.classes_: List[str] = []
+        self.centroids_: List[List[float]] = []
+        self.variances_: List[List[float]] = []
+
+    def fit(self, X, y):
+        grouped: Dict[str, List[List[float]]] = {}
+        for row, label in zip(X, y):
+            grouped.setdefault(str(label), []).append([float(v) for v in row])
+        self.classes_ = sorted(grouped)
+        self.centroids_, self.variances_ = [], []
+        for label in self.classes_:
+            rows = grouped[label]
+            n = len(rows)
+            width = len(rows[0])
+            mean = [sum(r[i] for r in rows) / n for i in range(width)]
+            var = [
+                max(sum((r[i] - mean[i]) ** 2 for r in rows) / n, self.VAR_FLOOR)
+                for i in range(width)
+            ]
+            self.centroids_.append(mean)
+            self.variances_.append(var)
+        return self
+
+    def _scores(self, row) -> List[float]:
+        variances = getattr(self, "variances_", None)
+        scores = []
+        for k, center in enumerate(self.centroids_):
+            if variances:
+                var = variances[k]
+                s = -0.5 * sum((a - b) ** 2 / v + math.log(v) for a, b, v in zip(row, center, var))
+            else:  # pickles from the first version
+                s = -0.5 * sum((a - b) ** 2 for a, b in zip(row, center))
+            scores.append(s)
+        return scores
+
+    def predict(self, X):
+        out = []
+        for row in X:
+            scores = self._scores([float(v) for v in row])
+            out.append(self.classes_[scores.index(max(scores))])
+        return out
+
+    def predict_proba(self, X):
+        out = []
+        for row in X:
+            scores = self._scores([float(v) for v in row])
+            top = max(scores)
+            exps = [math.exp(max(s - top, -700.0)) for s in scores]
+            total = sum(exps) or 1.0
+            out.append([e / total for e in exps])
+        return out
+
+# ---------------------------------------------------------------------------
+# time ordering + breath-window trimming
+# ---------------------------------------------------------------------------
+_WALL_CLOCK_COLUMNS = ("_time", "time", "recorded_at")
+_COUNTER_COLUMNS = ("timestamp_ns", "timestamp", "device_ms", "time", "_time", "recorded_at")
+
+def _timeline(frame):
+    """Sortable float per row (epoch seconds, or a device counter); NaN if unknown."""
+    pd = _pandas()
+    key = pd.Series(float("nan"), index=frame.index, dtype="float64")
+    epoch = pd.Timestamp("1970-01-01", tz="UTC")
+    for name in _WALL_CLOCK_COLUMNS:
+        if name not in frame.columns or pd.api.types.is_numeric_dtype(frame[name]):
+            continue
+        try:
+            stamps = pd.to_datetime(frame[name], utc=True, errors="coerce", format="ISO8601")
+        except (TypeError, ValueError):
+            stamps = pd.to_datetime(frame[name], utc=True, errors="coerce")
+        key = key.fillna((stamps - epoch).dt.total_seconds())
+    if key.isna().all():
+        for name in _COUNTER_COLUMNS:
+            if name in frame.columns and pd.api.types.is_numeric_dtype(frame[name]):
+                key = pd.to_numeric(frame[name], errors="coerce").astype("float64")
+                break
+    return key
+
+def _sort_chronological(raw):
+    """Order rows by session, then by real time, so 'position in session' is meaningful."""
+    if raw is None or raw.empty:
+        return raw
+    frame = raw.reset_index(drop=True)
+    frame = frame.assign(_sess=(frame["session"].astype(str) if "session" in frame.columns else ""),
+                         _key=_timeline(frame))
+    frame = frame.sort_values(["_sess", "_key"], kind="mergesort", na_position="last")
+    return frame.drop(columns=["_sess", "_key"]).reset_index(drop=True)
 
 def _col_floats(group, name) -> Optional[List[float]]:
     if name not in group.columns:
@@ -145,18 +285,16 @@ def _col_floats(group, name) -> Optional[List[float]]:
         out.append(number)
     return out
 
-
 def _median(values: List[float]) -> float:
     ordered = sorted(values)
     return ordered[len(ordered) // 2]
 
-
 def _breath_window(group) -> tuple:
-    """Return [onset, offset) for the in-blow samples of one session.
+    """Return (onset, offset, kind) for the in-blow samples of one session.
 
-    Breath takes look like your v3 export: a few quiet rows at co2≈400, a sharp
-    gas rise while the person blows, then a recovery tail after they stop.
-    Ambient / background sessions never leave the floor, so they are kept whole.
+    Breath takes look like: a few quiet rows at co2≈400, a sharp gas rise while
+    the person blows, then a recovery tail after they stop. Ambient / background
+    sessions never leave the floor, so they are kept whole.
     """
     n = len(group)
     if n < 6:
@@ -173,33 +311,30 @@ def _breath_window(group) -> tuple:
     sig: Optional[List[float]] = None
     kind = "co2"
     if co2:
-        base, peak, amount = rise(co2)
+        _, _, amount = rise(co2)
         if amount >= 80:
             sig = co2
     if sig is None and voc1:
-        base, peak, amount = rise(voc1)
+        base, _, amount = rise(voc1)
         if amount >= max(40.0, 0.12 * (base + 1)):
             sig = voc1
             kind = "voc1"
     if sig is None:
         return 0, n, "ambient"
 
-    base, peak, amount = rise(sig)
+    base, _, amount = rise(sig)
     on_delta = 40.0 if kind == "co2" else max(15.0, 0.06 * (base + 1))
     thresh_on = base + on_delta
-    onset = 0
-    found = False
+    onset = None
     for i in range(n - 1):
         if sig[i] >= thresh_on and sig[i + 1] >= thresh_on:
             onset = i
-            found = True
             break
-    if not found:
+    if onset is None:
         return 0, n, "ambient"
 
     peak_i = max(range(n), key=lambda i: sig[i])
-    if peak_i < onset:
-        peak_i = onset
+    peak_i = max(peak_i, onset)
 
     thresh_off = base + 0.42 * amount
     offset = n
@@ -211,33 +346,29 @@ def _breath_window(group) -> tuple:
         offset = n
     return onset, offset, "blow"
 
-
 def trim_breath_windows(raw) -> tuple:
     """Drop pre-blow quiet rows and post-blow recovery per session."""
-    pd = _pandas()
-    empty = {"dropped": 0, "kept": 0 if raw is None else int(len(raw)), "sessions_trimmed": 0, "sessions_full": 0}
+    total = 0 if raw is None else int(len(raw))
+    empty = {"dropped": 0, "kept": total, "sessions_trimmed": 0, "sessions_full": 0}
     if raw is None or raw.empty or "session" not in raw.columns:
         return raw, empty
 
-    time_col = next((c for c in ("_time", "time", "timestamp_ns", "timestamp") if c in raw.columns), None)
+    ordered_all = _sort_chronological(raw)
     keep_idx: List[Any] = []
-    dropped = 0
-    trimmed = 0
-    full = 0
-    for _, group in raw.groupby(raw["session"].astype(str), sort=False, dropna=False):
-        ordered = group.sort_values(time_col, kind="mergesort") if time_col else group
-        onset, offset, kind = _breath_window(ordered)
-        n = len(ordered)
+    dropped = trimmed = full = 0
+    for _, group in ordered_all.groupby(ordered_all["session"].astype(str), sort=False, dropna=False):
+        onset, offset, kind = _breath_window(group)
+        n = len(group)
         if kind == "blow" and (onset > 0 or offset < n):
             trimmed += 1
         else:
             full += 1
-        chosen = ordered.iloc[onset:offset]
+        chosen = group.iloc[onset:offset]
         dropped += n - len(chosen)
         keep_idx.extend(chosen.index.tolist())
     if not keep_idx:
-        return raw.iloc[0:0], {**empty, "dropped": int(len(raw)), "kept": 0}
-    out = raw.loc[keep_idx]
+        return ordered_all.iloc[0:0], {**empty, "dropped": total, "kept": 0}
+    out = ordered_all.loc[keep_idx]
     return out, {
         "dropped": int(dropped),
         "kept": int(len(out)),
@@ -245,7 +376,9 @@ def trim_breath_windows(raw) -> tuple:
         "sessions_full": int(full),
     }
 
-
+# ---------------------------------------------------------------------------
+# scaler
+# ---------------------------------------------------------------------------
 class ColumnScaler:
     """Per-column normalize / standardize, then reuse the same stats at inference."""
 
@@ -269,7 +402,7 @@ class ColumnScaler:
         mins: List[float] = []
         ranges: List[float] = []
         for i, name in enumerate(names):
-            mode = int(self.modes.get(name, PREP_NORM))
+            mode = int(self.modes.get(name, PREP_STD))
             if mode == PREP_DROP:
                 continue
             col = list(columns[i])
@@ -295,19 +428,18 @@ class ColumnScaler:
     def transform_row(self, sample: Dict[str, float]) -> Optional[List[float]]:
         out: List[float] = []
         for i, name in enumerate(self.features):
-            value = sample.get(name)
+            value = _num(sample.get(name))
             if value is None:
                 return None
-            raw = float(value)
             mode = self.kept_modes[i]
             if mode == PREP_STD:
                 denom = self.std_devs[i] or 1.0
-                out.append((raw - self.means[i]) / denom)
+                out.append((value - self.means[i]) / denom)
             elif mode == PREP_NORM:
                 denom = self.ranges[i] or 1.0
-                out.append((raw - self.mins[i]) / denom)
+                out.append((value - self.mins[i]) / denom)
             else:
-                out.append(raw)
+                out.append(value)
         return out
 
     def transform_rows(self, rows: List[List[float]], names: List[str]) -> List[List[float]]:
@@ -357,11 +489,139 @@ class ColumnScaler:
             "ranges": [round(x, 4) for x in self.ranges],
         }
 
+# ---------------------------------------------------------------------------
+# honest evaluation helpers
+# ---------------------------------------------------------------------------
+def _make_folds(labels: List[str], groups: List[str]) -> Tuple[str, List[tuple], dict]:
+    """Build leakage-aware train/test index splits.
 
+    groups[i] is the recording session of row i. Rows are assumed to be in
+    chronological order inside each session.
+    """
+    n = len(labels)
+    gids = [f"{g}|{l}" for g, l in zip(groups, labels)]
+    sessions_by_label: Dict[str, List[str]] = {}
+    for gid, label in zip(gids, labels):
+        bucket = sessions_by_label.setdefault(label, [])
+        if gid not in bucket:
+            bucket.append(gid)
+    per_label = {label: len(v) for label, v in sessions_by_label.items()}
+    fewest = min(per_label.values())
+
+    if fewest >= 2:  # hold out whole sessions -> measures generalisation to new sessions
+        splits = min(CV_FOLDS, fewest)
+        fold_of: Dict[str, int] = {}
+        for gid_list in sessions_by_label.values():
+            for j, gid in enumerate(sorted(gid_list)):
+                fold_of[gid] = j % splits
+        row_fold = [fold_of[g] for g in gids]
+        folds = [
+            ([i for i in range(n) if row_fold[i] != f], [i for i in range(n) if row_fold[i] == f])
+            for f in range(splits)
+        ]
+        return "session_holdout", folds, {"folds": splits, "purge_rows": 0, "sessions_per_label": per_label}
+
+    # one session for some label -> blocked CV inside each session with a purge gap
+    sizes = Counter(gids)
+    smallest = min(sizes.values())
+    k = max(2, min(CV_FOLDS, smallest // 6))
+    purge = min(CV_PURGE, smallest // 10)
+    position: List[int] = []
+    seen: Dict[str, int] = {}
+    for gid in gids:
+        position.append(seen.get(gid, 0))
+        seen[gid] = position[-1] + 1
+    block = [position[i] * k // sizes[gids[i]] for i in range(n)]
+    where = {(gids[i], position[i]): i for i in range(n)}
+    folds = []
+    for f in range(k):
+        test = [i for i in range(n) if block[i] == f]
+        if not test:
+            continue
+        banned = set(test)
+        for i in test:
+            for d in range(-purge, purge + 1):
+                j = where.get((gids[i], position[i] + d))
+                if j is not None:
+                    banned.add(j)
+        folds.append(([i for i in range(n) if i not in banned], test))
+    return "blocked_time", folds, {"folds": len(folds), "purge_rows": purge, "sessions_per_label": per_label}
+
+def _cv_predict(X, y, names, folds, modes, make_model) -> List[Optional[str]]:
+    """Out-of-fold predictions; the scaler is refit on each training fold."""
+    oof: List[Optional[str]] = [None] * len(y)
+    for train_idx, test_idx in folds:
+        if not test_idx or len({y[i] for i in train_idx}) < 2:
+            continue
+        scaler = ColumnScaler(modes).fit([X[i] for i in train_idx], names)
+        if not scaler.features:
+            continue
+        x_train = scaler.transform_rows([X[i] for i in train_idx], names)
+        x_test = scaler.transform_rows([X[i] for i in test_idx], names)
+        model = make_model()
+        model.fit(x_train, [y[i] for i in train_idx])
+        for i, label in zip(test_idx, model.predict(x_test)):
+            oof[i] = str(label)
+    return oof
+
+def _classification_report(y_true: List[str], y_pred: List[str]) -> dict:
+    """Same layout as sklearn's classification_report(output_dict=True)."""
+    labels = sorted(set(y_true) | set(y_pred))
+    report: Dict[str, Any] = {}
+    total = len(y_true)
+    rows = []
+    for label in labels:
+        tp = sum(1 for t, p in zip(y_true, y_pred) if t == label and p == label)
+        fp = sum(1 for t, p in zip(y_true, y_pred) if t != label and p == label)
+        fn = sum(1 for t, p in zip(y_true, y_pred) if t == label and p != label)
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        rows.append((precision, recall, f1, tp + fn))
+        report[label] = {"precision": precision, "recall": recall, "f1-score": f1, "support": tp + fn}
+    report["accuracy"] = sum(1 for t, p in zip(y_true, y_pred) if t == p) / total if total else 0.0
+    count = len(rows) or 1
+    report["macro avg"] = {
+        "precision": sum(r[0] for r in rows) / count,
+        "recall": sum(r[1] for r in rows) / count,
+        "f1-score": sum(r[2] for r in rows) / count,
+        "support": total,
+    }
+    weight = sum(r[3] for r in rows) or 1
+    report["weighted avg"] = {
+        "precision": sum(r[0] * r[3] for r in rows) / weight,
+        "recall": sum(r[1] * r[3] for r in rows) / weight,
+        "f1-score": sum(r[2] * r[3] for r in rows) / weight,
+        "support": total,
+    }
+    return report
+
+def _confusion(y_true: List[str], y_pred: List[str]) -> Dict[str, Dict[str, int]]:
+    table: Dict[str, Dict[str, int]] = {}
+    for t, p in zip(y_true, y_pred):
+        row = table.setdefault(t, {})
+        row[p] = row.get(p, 0) + 1
+    return table
+
+def _row_keys(frame, columns: List[str]):
+    """One string key per row (values rounded) plus an occurrence counter."""
+    pd = _pandas()
+    key = None
+    for column in columns:
+        if column in ("session", "item"):
+            part = frame[column].astype(str)
+        else:
+            part = pd.to_numeric(frame[column], errors="coerce").round(4).astype(str)
+        key = part if key is None else key + "|" + part
+    return key + "#" + key.groupby(key).cumcount().astype(str)
+
+# ---------------------------------------------------------------------------
+# the classifier
+# ---------------------------------------------------------------------------
 class SmellClassifier:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.features: List[str] = list(settings.field_names) or list(DEFAULT_FEATURES)
+        self.features: List[str] = model_feature_names(self._base_features())
         self.model_path = os.path.join(settings.data_dir, "breath_model.pkl")
 
         self._lock = threading.Lock()
@@ -384,41 +644,48 @@ class SmellClassifier:
         # sit silent for a minute and looks like the app is frozen.
         threading.Thread(target=self._load, name="voc-model-load", daemon=True).start()
 
+    def _base_features(self) -> List[str]:
+        return list(self.settings.field_names) or list(DEFAULT_FEATURES)
+
     # -- persistence -------------------------------------------------------
     def _load(self) -> None:
         if not os.path.exists(self.model_path):
             return
         try:
             payload = _joblib().load(self.model_path)
-            if isinstance(payload, dict):
-                self.model = payload.get("model")
-                self.features = payload.get("features") or self.features
+            # Only the current dict layout is accepted. Older pickles (no scaler, or
+            # trained on the old features / with the leaky evaluation) are left
+            # unloaded so the app retrains at startup.
+            if not isinstance(payload, dict) or int(payload.get("format", 1)) < MODEL_FORMAT:
+                return
+            scaler_payload = payload.get("scaler")
+            model = payload.get("model")
+            if model is None or not scaler_payload:
+                return
+            scaler = ColumnScaler.from_dict(scaler_payload)
+            with self._lock:
+                self.model = model
+                self.scaler = scaler
+                self.features = list(scaler.features) or self.features
                 self.metrics = payload.get("metrics")
                 self.last_trained_at = payload.get("trained_at")
                 self.trained_version = payload.get("trained_version")
                 self.human_dataset = bool(payload.get("human_dataset"))
                 self.trim_stats = dict(payload.get("trim_stats") or {})
-                scaler_payload = payload.get("scaler")
-                self.scaler = ColumnScaler.from_dict(scaler_payload) if scaler_payload else None
-            else:
-                self.model = payload
-                self.scaler = None
-            # Old pickles have no scaler; leave them unloaded so startup retrains.
-            self.ready = self.model is not None and self.scaler is not None
-            if self.ready:
-                self.backend = type(self.model).__name__
-                if self.scaler.features:
-                    self.features = list(self.scaler.features)
+                self.backend = type(model).__name__
+                self.ready = True
         except Exception as exc:
             # A RandomForest pickle cannot be loaded if sklearn DLLs are blocked.
-            self.ready = False
-            self.model = None
+            with self._lock:
+                self.ready = False
+                self.model = None
             log.warning("could not load %s: %s", self.model_path, exc)
 
     def _save(self) -> None:
         os.makedirs(self.settings.data_dir, exist_ok=True)
         _joblib().dump(
             {
+                "format": MODEL_FORMAT,
                 "model": self.model,
                 "features": self.features,
                 "metrics": self.metrics,
@@ -438,7 +705,7 @@ class SmellClassifier:
         if not os.path.isdir(directory):
             return pd.DataFrame()
         frames = []
-        for name in os.listdir(directory):
+        for name in sorted(os.listdir(directory)):
             if not name.endswith(".csv"):
                 continue
             path = os.path.join(directory, name)
@@ -468,7 +735,28 @@ class SmellClassifier:
             result = result[result["version"].astype(str).str.strip() == version]
         return result
 
+    def _merge_sources(self, csv_df, cloud_df) -> tuple:
+        """Concatenate CSV + cloud rows, dropping cloud rows already present locally."""
+        pd = _pandas()
+        have_csv = csv_df is not None and not csv_df.empty
+        have_cloud = cloud_df is not None and not cloud_df.empty
+        duplicates = 0
+        if have_csv and have_cloud:
+            cols = [c for c in ("session", "item", *self._base_features())
+                    if c in csv_df.columns and c in cloud_df.columns]
+            if "item" in cols and len(cols) >= 3:
+                local = set(_row_keys(csv_df, cols))
+                fresh = ~_row_keys(cloud_df, cols).isin(local)
+                duplicates = int((~fresh).sum())
+                cloud_df = cloud_df[fresh]
+        parts = [p for p in (csv_df if have_csv else None, cloud_df if have_cloud else None)
+                 if p is not None and not p.empty]
+        raw = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+        return raw, duplicates
+
     def _prepare(self, raw, version: Optional[str] = None):
+        """Return (frame[base features + item (+ session)], base feature names)."""
+        pd = _pandas()
         if raw is None or raw.empty or "item" not in raw.columns:
             return None, []
         if version:
@@ -478,19 +766,43 @@ class SmellClassifier:
             raw = raw[version_values == version]
             if raw.empty:
                 return None, []
-        base = list(self.settings.field_names) or list(DEFAULT_FEATURES)
-        features = [name for name in base if name in raw.columns]
+        features = [name for name in self._base_features() if name in raw.columns]
         if len(features) < 3:
             return None, []
-        frame = raw[features + ["item"]].copy()
+        keep = features + ["item"] + (["session"] if "session" in raw.columns else [])
+        frame = raw[keep].copy()
+        frame[features] = frame[features].apply(pd.to_numeric, errors="coerce")
+        frame = frame.replace([float("inf"), float("-inf")], float("nan"))
         frame["item"] = unify_item_labels(frame["item"].tolist())
         frame = frame[frame["item"] != ""]
-        frame = frame.dropna()
+        frame = frame.dropna(subset=features + ["item"])
+        if "session" in frame.columns:
+            frame["session"] = frame["session"].fillna("unknown").astype(str)
         if frame.empty:
             return None, []
-        return frame, features
+        return frame.reset_index(drop=True), features
 
     # -- train / predict ---------------------------------------------------
+    def _fail(self, message: str, version, human_dataset: bool, trim_stats: dict,
+              rows: int = 0, classes: Optional[Dict[str, int]] = None) -> dict:
+        with self._lock:
+            self.ready = False
+            self.model = None
+            self.scaler = None
+            self.source_rows = rows
+            self.source_classes = classes or {}
+            self.trained_version = version
+            self.human_dataset = human_dataset
+            self.trim_stats = trim_stats
+            self.last_error = message
+        return self.status()
+
+    def _model_factory(self) -> Tuple[str, Callable[[], Any]]:
+        forest = _try_sklearn()
+        if forest is not None:
+            return "random_forest", lambda: forest(**RF_PARAMS)
+        return "nearest_centroid", NearestCentroid
+
     def train(self, version: Optional[str] = None, human_dataset: bool = False) -> dict:
         with self._lock:
             if self.training:
@@ -500,109 +812,117 @@ class SmellClassifier:
 
         try:
             return self._train_unlocked(version, human_dataset=bool(human_dataset))
+        except Exception as exc:  # never leave the UI stuck on "training"
+            log.exception("training failed")
+            with self._lock:
+                self.last_error = f"training failed: {exc}"
+            return self.status()
         finally:
             with self._lock:
                 self.training = False
 
     def _train_unlocked(self, version: Optional[str] = None, human_dataset: bool = False) -> dict:
-        pd = _pandas()
         csv_df = self._load_csv()
         cloud_df = self._load_cloud(version)
-        parts = [p for p in (csv_df, cloud_df) if p is not None and not p.empty]
-        raw = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-        trim_stats = {"dropped": 0, "kept": 0 if raw is None else int(len(raw)), "sessions_trimmed": 0, "sessions_full": 0}
+        raw, duplicates = self._merge_sources(csv_df, cloud_df)
+        raw = _sort_chronological(raw)
+
+        trim_stats = {"dropped": 0, "kept": int(len(raw)), "sessions_trimmed": 0, "sessions_full": 0}
         if human_dataset and raw is not None and not raw.empty:
             raw, trim_stats = trim_breath_windows(raw)
-        frame, candidates = self._prepare(raw, version)
+
+        frame, base = self._prepare(raw, version)
         if frame is None:
-            self.ready = False
-            self.model = None
-            self.scaler = None
-            self.source_rows = 0
-            self.source_classes = {}
-            self.trained_version = version
-            self.human_dataset = human_dataset
-            self.trim_stats = trim_stats
-            self.last_error = "no labelled samples yet — record at least two different smells"
-            return self.status()
+            return self._fail("no labelled samples yet — record at least two different smells",
+                              version, human_dataset, trim_stats)
 
-        counts = frame["item"].value_counts().to_dict()
-        self.source_rows = int(len(frame))
-        self.source_classes = {str(k): int(v) for k, v in counts.items()}
-
+        counts = Counter(frame["item"].tolist())
         if len(counts) < MIN_CLASSES:
-            self.ready = False
-            self.model = None
-            self.scaler = None
-            self.human_dataset = human_dataset
-            self.trim_stats = trim_stats
-            self.last_error = (
+            return self._fail(
                 f"need at least {MIN_CLASSES} different labels to train "
-                f"(have {len(counts)}: {', '.join(counts)})"
+                f"(have {len(counts)}: {', '.join(counts)})",
+                version, human_dataset, trim_stats, len(frame), dict(counts))
+
+        warnings: List[str] = []
+        dropped_classes = {label: c for label, c in counts.items() if c < MIN_PER_CLASS}
+        if dropped_classes:
+            frame = frame[~frame["item"].isin(dropped_classes)].reset_index(drop=True)
+            warnings.append(
+                "labels left out (fewer than %d samples): %s"
+                % (MIN_PER_CLASS, ", ".join(f"{k} ({v})" for k, v in sorted(dropped_classes.items())))
             )
-            return self.status()
+            counts = Counter(frame["item"].tolist())
+        source_classes = {str(k): int(v) for k, v in counts.items()}
+        if len(counts) < MIN_CLASSES:
+            return self._fail(
+                f"need at least {MIN_CLASSES} labels with {MIN_PER_CLASS}+ samples each "
+                f"(have {source_classes})", version, human_dataset, trim_stats, len(frame), source_classes)
         if len(frame) < MIN_SAMPLES:
-            self.ready = False
-            self.model = None
-            self.scaler = None
-            self.human_dataset = human_dataset
-            self.trim_stats = trim_stats
-            self.last_error = f"need at least {MIN_SAMPLES} labelled samples (have {len(frame)})"
-            return self.status()
+            return self._fail(f"need at least {MIN_SAMPLES} labelled samples (have {len(frame)})",
+                              version, human_dataset, trim_stats, len(frame), source_classes)
+
+        names = model_feature_names(base)
+        if len(names) < 3:
+            return self._fail("not enough sensor channels left after excluding environment fields",
+                              version, human_dataset, trim_stats, len(frame), source_classes)
 
         y = frame["item"].astype(str).tolist()
-        X_raw = _rows(frame, candidates)
-        scaler = ColumnScaler(preprocess_modes(human_dataset))
-        scaler.fit(X_raw, candidates)
-        if len(scaler.features) < 3:
-            self.ready = False
-            self.model = None
-            self.scaler = None
-            self.human_dataset = human_dataset
-            self.trim_stats = trim_stats
-            self.last_error = "not enough sensor channels left after scaling / drop"
-            return self.status()
-        X = scaler.transform_rows(X_raw, candidates)
+        groups = frame["session"].tolist() if "session" in frame.columns else list(y)
+        engineered = [engineer_sample(r) for r in frame[base].to_dict("records")]
+        X = [[row[name] for name in names] for row in engineered]
+        modes = {name: PREP_STD for name in names}
+
+        # ---- honest evaluation (out-of-fold) --------------------------------
+        backend, make_model = self._model_factory()
+        strategy, folds, split_info = _make_folds(y, groups)
+        oof = _cv_predict(X, y, names, folds, modes, make_model)
+        scored = [(t, p) for t, p in zip(y, oof) if p is not None]
+        if not scored:
+            return self._fail("could not evaluate the model (too little data per fold)",
+                              version, human_dataset, trim_stats, len(frame), source_classes)
+        y_true = [t for t, _ in scored]
+        y_pred = [p for _, p in scored]
+        report = _classification_report(y_true, y_pred)
+        accuracy = float(report["accuracy"])
+        baseline = max(counts.values()) / len(y)
+
+        # Would temperature / humidity alone have "predicted" the label?
+        env_cols = [c for c in base if c in ENV_FIELDS]
+        env_accuracy = None
+        if env_cols and not INCLUDE_ENVIRONMENT:
+            env_rows = [[float(r.get(c, 0.0)) for c in env_cols] for r in engineered]
+            env_oof = _cv_predict(env_rows, y, env_cols, folds, {c: PREP_STD for c in env_cols}, make_model)
+            pairs = [(t, p) for t, p in zip(y, env_oof) if p is not None]
+            if pairs:
+                env_accuracy = sum(1 for t, p in pairs if t == p) / len(pairs)
+                if env_accuracy >= 0.6 and env_accuracy > baseline + 0.2:
+                    warnings.append(
+                        f"{', '.join(env_cols)} alone identify the label {env_accuracy:.0%} of the time — "
+                        "they fingerprint the recording session, so they are excluded from the model"
+                    )
+        if strategy == "blocked_time":
+            warnings.append(
+                "some labels have a single recording session, so accuracy only shows consistency inside "
+                "that session; record >= 2 sessions per label (different days/rooms) for a real "
+                "generalisation estimate"
+            )
+        if max(counts.values()) > 3 * min(counts.values()):
+            warnings.append("classes are imbalanced (>3x); balanced class weights are used")
+
+        # ---- final model on all data ---------------------------------------
+        scaler = ColumnScaler(modes).fit(X, names)
+        model = make_model()
+        model.fit(scaler.transform_rows(X, names), y)
         features = list(scaler.features)
-        n = len(X)
-        split = max(1, int(n * 0.2))
-        X_test, y_test = X[:split], y[:split]
-        X_train, y_train = X[split:], y[split:]
-        if not X_train:
-            X_train, y_train = X, y
+        importances: Dict[str, float] = {}
+        if hasattr(model, "feature_importances_"):
+            importances = {
+                name: round(float(score), 4)
+                for name, score in zip(features, model.feature_importances_)
+            }
 
-        sklearn = _try_sklearn()
-        report = None
-        importances = {}
-        if sklearn:
-            RandomForestClassifier, classification_report, train_test_split = sklearn
-            scaled_frame = pd.DataFrame(X, columns=features)
-            y_series = frame["item"].astype(str)
-            try:
-                stratify = y_series if y_series.value_counts().min() >= 2 else None
-                X_tr, X_te, y_tr, y_te = train_test_split(
-                    scaled_frame, y_series, test_size=0.2, random_state=42, stratify=stratify
-                )
-            except ValueError:
-                X_tr, X_te, y_tr, y_te = scaled_frame, scaled_frame, y_series, y_series
-            model = RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=1)
-            model.fit(X_tr, y_tr)
-            y_pred = model.predict(X_te)
-            report = classification_report(y_te, y_pred, output_dict=True, zero_division=0)
-            accuracy = float(report.get("accuracy", 0.0))
-            if hasattr(model, "feature_importances_"):
-                importances = {
-                    name: round(float(score), 4)
-                    for name, score in zip(features, model.feature_importances_)
-                }
-            backend = "random_forest"
-        else:
-            model = NearestCentroid()
-            model.fit(X_train, y_train)
-            y_pred = model.predict(X_test)
-            accuracy = sum(a == b for a, b in zip(y_pred, y_test)) / max(len(y_test), 1)
-            backend = "nearest_centroid"
-
+        csv_rows = int(len(csv_df)) if csv_df is not None and not csv_df.empty else 0
+        cloud_rows = int(len(cloud_df)) if cloud_df is not None and not cloud_df.empty else 0
         with self._lock:
             self.model = model
             self.features = features
@@ -614,18 +934,29 @@ class SmellClassifier:
             self.human_dataset = human_dataset
             self.trim_stats = trim_stats
             self.last_error = None
+            self.source_rows = int(len(frame))
+            self.source_classes = source_classes
             self.metrics = {
                 "samples": self.source_rows,
-                "classes": self.source_classes,
-                "accuracy": accuracy,
+                "classes": source_classes,
+                "accuracy": accuracy,                      # out-of-fold, NOT a random split
+                "macro_f1": float(report["macro avg"]["f1-score"]),
+                "baseline_accuracy": baseline,             # always guessing the biggest class
                 "report": report,
+                "confusion": _confusion(y_true, y_pred),
                 "importances": importances,
                 "features": list(features),
                 "backend": backend,
                 "scaling": scaler.summary(),
-                "csv_rows": int(len(csv_df)) if csv_df is not None and not csv_df.empty else 0,
-                "cloud_rows": int(len(cloud_df)) if cloud_df is not None and not cloud_df.empty else 0,
-                "influx_rows": int(len(cloud_df)) if cloud_df is not None and not cloud_df.empty else 0,
+                "split": {"strategy": strategy, "evaluated_rows": len(scored), **split_info},
+                "warnings": warnings,
+                "environment_only_accuracy": env_accuracy,
+                "excluded_features": [] if INCLUDE_ENVIRONMENT else list(ENV_FIELDS),
+                "dropped_classes": dropped_classes,
+                "duplicates_removed": duplicates,
+                "csv_rows": csv_rows,
+                "cloud_rows": cloud_rows,
+                "influx_rows": cloud_rows,
                 "human_dataset": human_dataset,
                 "trim": trim_stats,
             }
@@ -635,14 +966,13 @@ class SmellClassifier:
                 log.warning("could not save model: %s", exc)
 
         log.info(
-            "trained (%s) on %s samples / %s classes (accuracy=%s, human=%s, trimmed=%s)",
-            backend,
-            self.source_rows,
-            len(counts),
-            f"{accuracy:.3f}" if accuracy is not None else "n/a",
-            human_dataset,
-            trim_stats.get("dropped", 0),
+            "trained (%s) on %d samples / %d classes: %s accuracy=%.3f macroF1=%.3f "
+            "(baseline %.3f, human=%s, trimmed=%s, duplicates=%d)",
+            backend, self.source_rows, len(counts), strategy, accuracy,
+            self.metrics["macro_f1"], baseline, human_dataset, trim_stats.get("dropped", 0), duplicates,
         )
+        for message in warnings:
+            log.warning("training note: %s", message)
         return self.status()
 
     def train_async(
@@ -663,48 +993,27 @@ class SmellClassifier:
     def predict(self, sample: Dict[str, float]) -> Optional[dict]:
         with self._lock:
             model = self.model
-            features = list(self.features)
             ready = self.ready
             scaler = self.scaler
-        if not ready or model is None:
+        if not ready or model is None or scaler is None:
             return None
-        if scaler is not None:
-            scaled = scaler.transform_row(sample)
-            if scaled is None:
-                return None
-            values = [scaled]
-        else:
-            row = {name: sample.get(name) for name in features}
-            if any(value is None for value in row.values()):
-                return None
-            values = [[row[name] for name in features]]
+        values = scaler.transform_row(engineer_sample(sample))
+        if values is None:
+            return None
         try:
-            if hasattr(model, "predict_proba") and not isinstance(model, NearestCentroid):
-                frame = _pandas().DataFrame(values, columns=features)
-                label = model.predict(frame)[0]
-                proba = model.predict_proba(frame)[0]
-                classes = model.classes_
-            else:
-                label = model.predict(values)[0]
-                proba = model.predict_proba(values)[0]
-                classes = model.classes_
+            proba = [float(p) for p in model.predict_proba([values])[0]]
+            classes = [str(c) for c in model.classes_]
         except Exception as exc:
             log.warning("predict failed: %s", exc)
             return None
+        label = classes[proba.index(max(proba))]
         ranking = sorted(
-            (
-                {"item": str(cls), "confidence": round(float(p) * 100, 1)}
-                for cls, p in zip(classes, proba)
-            ),
+            ({"item": cls, "confidence": round(p * 100, 1)} for cls, p in zip(classes, proba)),
             key=lambda item: item["confidence"],
             reverse=True,
         )
-        item, confidence, ranking = unify_ranking(ranking, str(label))
-        result = {
-            "item": item,
-            "confidence": confidence,
-            "ranking": ranking,
-        }
+        item, confidence, ranking = unify_ranking(ranking, label)
+        result = {"item": item, "confidence": confidence, "ranking": ranking}
         with self._lock:
             self.last_prediction = result
         return result
