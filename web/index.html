@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=versionfix1">
+  <link rel="stylesheet" href="/static/style.css?v=human1">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
 <body>
@@ -98,6 +98,11 @@
           <span>Training version</span>
           <select id="train-version"><option value="">All versions</option></select>
         </label>
+        <label class="check-row" title="Use gas sensors only and trim quiet samples before/after a breath">
+          <input type="checkbox" id="human-dataset">
+          <span>Human / breath dataset</span>
+        </label>
+        <p class="hint">When enabled, training ignores temperature, humidity and pressure, and drops the quiet samples before someone starts blowing and after they stop. Background sessions with no gas rise are kept in full.</p>
         <p class="hint">This tab takes over the Wio screen (TAKEOVER) and shows the live prediction. It pings every few seconds so the board keeps the display.</p>
         <div id="pred-empty" class="pred-empty">
           Record at least two different smells on Capture. The model retrains when you stop.
@@ -160,6 +165,6 @@
       </section>
     </section>
   </main>
-  <script src="/static/app.js?v=versionfix1"></script>
+  <script src="/static/app.js?v=human1"></script>
 </body>
 </html>

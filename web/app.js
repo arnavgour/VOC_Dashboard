@@ -306,14 +306,25 @@ function renderModel(model) {
         ? "z-score"
         : "mixed";
   const dropped = (scale.dropped || []).join(", ") || "—";
+  const trim = m.trim || {};
+  const human = model.human_dataset || m.human_dataset;
+  const trimNote = human
+    ? `${trim.dropped ?? 0} pre/post-blow dropped`
+    : "off";
   meta.innerHTML = `
     <div><dt>Samples</dt><dd>${m.samples ?? 0}</dd></div>
     <div><dt>Classes</dt><dd>${classes}</dd></div>
     <div><dt>Accuracy</dt><dd>${m.accuracy != null ? (m.accuracy * 100).toFixed(1) + "%" : "—"}</dd></div>
     <div><dt>Version</dt><dd>${esc(model.trained_version || "All data")}</dd></div>
+    <div><dt>Human</dt><dd>${human ? "breath mode" : "off"}</dd></div>
+    <div><dt>Trim</dt><dd>${esc(trimNote)}</dd></div>
     <div><dt>Scale</dt><dd>${esc(scaleLabel)}</dd></div>
     <div><dt>Dropped</dt><dd>${esc(dropped)}</dd></div>
   `;
+  const humanBox = document.getElementById("human-dataset");
+  if (humanBox && !humanBox.dataset.touched) {
+    humanBox.checked = !!human;
+  }
 }
 
 async function refreshRecordings() {
@@ -612,13 +623,27 @@ document.getElementById("btn-record").addEventListener("click", async () => {
 document.getElementById("btn-train").addEventListener("click", async () => {
   document.getElementById("pill-model").textContent = "Train";
   document.getElementById("pill-model").className = "stat warn";
+  const humanBox = document.getElementById("human-dataset");
+  localStorage.setItem("voc-human-dataset", humanBox.checked ? "1" : "0");
   const status = await (await fetch("/api/model/train", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ version: document.getElementById("train-version").value || null }),
+    body: JSON.stringify({
+      version: document.getElementById("train-version").value || null,
+      human_dataset: humanBox.checked,
+    }),
   })).json();
   renderModel(status);
 });
+
+document.getElementById("human-dataset").addEventListener("change", (ev) => {
+  ev.target.dataset.touched = "1";
+  localStorage.setItem("voc-human-dataset", ev.target.checked ? "1" : "0");
+});
+if (localStorage.getItem("voc-human-dataset") === "1") {
+  document.getElementById("human-dataset").checked = true;
+  document.getElementById("human-dataset").dataset.touched = "1";
+}
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";

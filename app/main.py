@@ -196,6 +196,7 @@ class RecordBody(BaseModel):
 
 class TrainBody(BaseModel):
     version: Optional[str] = None
+    human_dataset: bool = False
 
 
 class SourceBody(BaseModel):
@@ -365,7 +366,7 @@ def get_model():
 
 @app.post("/api/model/train")
 def post_model_train(body: TrainBody = TrainBody()):
-    status = classifier.train(body.version)
+    status = classifier.train(body.version, human_dataset=body.human_dataset)
     _broadcast_from_thread({"type": "model", "model": status})
     return status
 

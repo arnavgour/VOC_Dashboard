@@ -202,6 +202,22 @@ html, body {
 .field span { color: var(--muted); font-size: 12px; }
 .field.compact { margin: 0; width: 120px; flex: 0 0 120px; }
 
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 8px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.check-row input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent, #3ee0c3);
+  padding: 0;
+}
+
 input, select, button {
   background: #0c1217;
   color: var(--text);

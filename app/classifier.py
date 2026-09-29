@@ -120,6 +120,131 @@ DEFAULT_PREPROCESS = {
     "co": PREP_NORM,
 }
 
+HUMAN_ENV_FIELDS = ("temp", "humd", "pres")
+
+
+def preprocess_modes(human_dataset: bool) -> Dict[str, int]:
+    modes = dict(DEFAULT_PREPROCESS)
+    if human_dataset:
+        for name in HUMAN_ENV_FIELDS:
+            modes[name] = PREP_DROP
+    return modes
+
+
+def _col_floats(group, name) -> Optional[List[float]]:
+    if name not in group.columns:
+        return None
+    out: List[float] = []
+    for value in group[name].tolist():
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number != number:
+            return None
+        out.append(number)
+    return out
+
+
+def _median(values: List[float]) -> float:
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def _breath_window(group) -> tuple:
+    """Return [onset, offset) for the in-blow samples of one session.
+
+    Breath takes look like your v3 export: a few quiet rows at co2≈400, a sharp
+    gas rise while the person blows, then a recovery tail after they stop.
+    Ambient / background sessions never leave the floor, so they are kept whole.
+    """
+    n = len(group)
+    if n < 6:
+        return 0, n, "short"
+
+    co2 = _col_floats(group, "co2")
+    voc1 = _col_floats(group, "voc1")
+
+    def rise(values: List[float]) -> tuple:
+        base = _median(values[: min(3, len(values))])
+        peak = max(values)
+        return base, peak, peak - base
+
+    sig: Optional[List[float]] = None
+    kind = "co2"
+    if co2:
+        base, peak, amount = rise(co2)
+        if amount >= 80:
+            sig = co2
+    if sig is None and voc1:
+        base, peak, amount = rise(voc1)
+        if amount >= max(40.0, 0.12 * (base + 1)):
+            sig = voc1
+            kind = "voc1"
+    if sig is None:
+        return 0, n, "ambient"
+
+    base, peak, amount = rise(sig)
+    on_delta = 40.0 if kind == "co2" else max(15.0, 0.06 * (base + 1))
+    thresh_on = base + on_delta
+    onset = 0
+    found = False
+    for i in range(n - 1):
+        if sig[i] >= thresh_on and sig[i + 1] >= thresh_on:
+            onset = i
+            found = True
+            break
+    if not found:
+        return 0, n, "ambient"
+
+    peak_i = max(range(n), key=lambda i: sig[i])
+    if peak_i < onset:
+        peak_i = onset
+
+    thresh_off = base + 0.42 * amount
+    offset = n
+    for i in range(peak_i + 1, n - 1):
+        if sig[i] <= thresh_off and sig[i + 1] <= thresh_off:
+            offset = i
+            break
+    if offset - onset < 4:
+        offset = n
+    return onset, offset, "blow"
+
+
+def trim_breath_windows(raw) -> tuple:
+    """Drop pre-blow quiet rows and post-blow recovery per session."""
+    pd = _pandas()
+    empty = {"dropped": 0, "kept": 0 if raw is None else int(len(raw)), "sessions_trimmed": 0, "sessions_full": 0}
+    if raw is None or raw.empty or "session" not in raw.columns:
+        return raw, empty
+
+    time_col = next((c for c in ("_time", "time", "timestamp_ns", "timestamp") if c in raw.columns), None)
+    keep_idx: List[Any] = []
+    dropped = 0
+    trimmed = 0
+    full = 0
+    for _, group in raw.groupby(raw["session"].astype(str), sort=False, dropna=False):
+        ordered = group.sort_values(time_col, kind="mergesort") if time_col else group
+        onset, offset, kind = _breath_window(ordered)
+        n = len(ordered)
+        if kind == "blow" and (onset > 0 or offset < n):
+            trimmed += 1
+        else:
+            full += 1
+        chosen = ordered.iloc[onset:offset]
+        dropped += n - len(chosen)
+        keep_idx.extend(chosen.index.tolist())
+    if not keep_idx:
+        return raw.iloc[0:0], {**empty, "dropped": int(len(raw)), "kept": 0}
+    out = raw.loc[keep_idx]
+    return out, {
+        "dropped": int(dropped),
+        "kept": int(len(out)),
+        "sessions_trimmed": int(trimmed),
+        "sessions_full": int(full),
+    }
+
 
 class ColumnScaler:
     """Per-column normalize / standardize, then reuse the same stats at inference."""
@@ -252,6 +377,8 @@ class SmellClassifier:
         self.backend = "pending"
         self.scaler: Optional[ColumnScaler] = None
         self.trained_version: Optional[str] = None
+        self.human_dataset = False
+        self.trim_stats: Dict[str, int] = {}
 
         # Load off the main thread — importing sklearn/joblib on Windows can
         # sit silent for a minute and looks like the app is frozen.
@@ -269,6 +396,8 @@ class SmellClassifier:
                 self.metrics = payload.get("metrics")
                 self.last_trained_at = payload.get("trained_at")
                 self.trained_version = payload.get("trained_version")
+                self.human_dataset = bool(payload.get("human_dataset"))
+                self.trim_stats = dict(payload.get("trim_stats") or {})
                 scaler_payload = payload.get("scaler")
                 self.scaler = ColumnScaler.from_dict(scaler_payload) if scaler_payload else None
             else:
@@ -295,6 +424,8 @@ class SmellClassifier:
                 "metrics": self.metrics,
                 "trained_at": self.last_trained_at,
                 "trained_version": self.trained_version,
+                "human_dataset": self.human_dataset,
+                "trim_stats": self.trim_stats,
                 "scaler": self.scaler.to_dict() if self.scaler else None,
             },
             self.model_path,
@@ -399,7 +530,7 @@ class SmellClassifier:
         return frame, features
 
     # -- train / predict ---------------------------------------------------
-    def train(self, version: Optional[str] = None) -> dict:
+    def train(self, version: Optional[str] = None, human_dataset: bool = False) -> dict:
         with self._lock:
             if self.training:
                 return self.status()
@@ -407,17 +538,20 @@ class SmellClassifier:
             self.last_error = None
 
         try:
-            return self._train_unlocked(version)
+            return self._train_unlocked(version, human_dataset=bool(human_dataset))
         finally:
             with self._lock:
                 self.training = False
 
-    def _train_unlocked(self, version: Optional[str] = None) -> dict:
+    def _train_unlocked(self, version: Optional[str] = None, human_dataset: bool = False) -> dict:
         pd = _pandas()
         csv_df = self._load_csv()
         influx_df = self._load_influx(version)
         parts = [p for p in (csv_df, influx_df) if p is not None and not p.empty]
         raw = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+        trim_stats = {"dropped": 0, "kept": 0 if raw is None else int(len(raw)), "sessions_trimmed": 0, "sessions_full": 0}
+        if human_dataset and raw is not None and not raw.empty:
+            raw, trim_stats = trim_breath_windows(raw)
         frame, candidates = self._prepare(raw, version)
         if frame is None:
             self.ready = False
@@ -426,6 +560,8 @@ class SmellClassifier:
             self.source_rows = 0
             self.source_classes = {}
             self.trained_version = version
+            self.human_dataset = human_dataset
+            self.trim_stats = trim_stats
             self.last_error = "no labelled samples yet — record at least two different smells"
             return self.status()
 
@@ -437,6 +573,8 @@ class SmellClassifier:
             self.ready = False
             self.model = None
             self.scaler = None
+            self.human_dataset = human_dataset
+            self.trim_stats = trim_stats
             self.last_error = (
                 f"need at least {MIN_CLASSES} different labels to train "
                 f"(have {len(counts)}: {', '.join(counts)})"
@@ -446,17 +584,21 @@ class SmellClassifier:
             self.ready = False
             self.model = None
             self.scaler = None
+            self.human_dataset = human_dataset
+            self.trim_stats = trim_stats
             self.last_error = f"need at least {MIN_SAMPLES} labelled samples (have {len(frame)})"
             return self.status()
 
         y = frame["item"].astype(str).tolist()
         X_raw = _rows(frame, candidates)
-        scaler = ColumnScaler()
+        scaler = ColumnScaler(preprocess_modes(human_dataset))
         scaler.fit(X_raw, candidates)
         if len(scaler.features) < 3:
             self.ready = False
             self.model = None
             self.scaler = None
+            self.human_dataset = human_dataset
+            self.trim_stats = trim_stats
             self.last_error = "not enough sensor channels left after scaling / drop"
             return self.status()
         X = scaler.transform_rows(X_raw, candidates)
@@ -508,6 +650,8 @@ class SmellClassifier:
             self.ready = True
             self.last_trained_at = time.time()
             self.trained_version = version
+            self.human_dataset = human_dataset
+            self.trim_stats = trim_stats
             self.last_error = None
             self.metrics = {
                 "samples": self.source_rows,
@@ -520,6 +664,8 @@ class SmellClassifier:
                 "scaling": scaler.summary(),
                 "csv_rows": int(len(csv_df)) if csv_df is not None and not csv_df.empty else 0,
                 "influx_rows": int(len(influx_df)) if influx_df is not None and not influx_df.empty else 0,
+                "human_dataset": human_dataset,
+                "trim": trim_stats,
             }
             try:
                 self._save()
@@ -527,20 +673,26 @@ class SmellClassifier:
                 log.warning("could not save model: %s", exc)
 
         log.info(
-            "trained (%s) on %s samples / %s classes (accuracy=%s)",
+            "trained (%s) on %s samples / %s classes (accuracy=%s, human=%s, trimmed=%s)",
             backend,
             self.source_rows,
             len(counts),
             f"{accuracy:.3f}" if accuracy is not None else "n/a",
+            human_dataset,
+            trim_stats.get("dropped", 0),
         )
         return self.status()
 
     def train_async(
         self, on_done: Optional[Callable[[dict], None]] = None,
         version: Optional[str] = None,
+        human_dataset: Optional[bool] = None,
     ) -> None:
+        if human_dataset is None:
+            human_dataset = self.human_dataset
+
         def run() -> None:
-            result = self.train(version)
+            result = self.train(version, human_dataset=bool(human_dataset))
             if on_done:
                 on_done(result)
 
@@ -607,4 +759,5 @@ class SmellClassifier:
                 "features": list(self.features),
                 "backend": self.backend,
                 "trained_version": self.trained_version,
+                "human_dataset": self.human_dataset,
             }
