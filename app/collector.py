@@ -17,6 +17,7 @@ from typing import Callable, Dict, List, Optional
 
 from .config import Settings
 from .influx import InfluxWriter, build_line
+from .labels import canonical_item, pick_display_name
 from .wio_lcd import PING_INTERVAL_S, WioLcd
 
 log = logging.getLogger(__name__)
@@ -367,19 +368,48 @@ class Collector:
             recordings = all_recordings
         classes: Dict[str, dict] = {}
         for row in recordings:
+            raw_item = (row.get("item") or "").strip() or "unlabelled"
+            key = canonical_item(raw_item)
             bucket = classes.setdefault(
-                row["item"],
-                {"item": row["item"], "recordings": 0, "samples": 0, "last_modified": 0.0},
+                key,
+                {
+                    "spellings": {},
+                    "recordings": 0,
+                    "samples": 0,
+                    "last_modified": 0.0,
+                    "versions": [],
+                    "sources": set(),
+                },
             )
+            bucket["spellings"][raw_item] = bucket["spellings"].get(raw_item, 0) + int(row.get("samples") or 0)
             bucket["recordings"] += 1
             bucket["samples"] += row["samples"]
             bucket["last_modified"] = max(bucket["last_modified"], row["modified"] or 0.0)
+            if row.get("version") and row["version"] not in bucket["versions"]:
+                bucket["versions"].append(row["version"])
+            bucket["sources"].add(row.get("source") or "local")
+        class_list = []
+        for bucket in classes.values():
+            sources = sorted(bucket["sources"])
+            class_list.append(
+                {
+                    "item": pick_display_name(bucket["spellings"]),
+                    "recordings": bucket["recordings"],
+                    "samples": bucket["samples"],
+                    "last_modified": bucket["last_modified"],
+                    "versions": bucket["versions"],
+                    "source": "cloud" if sources == ["cloud"] else ("mixed" if len(sources) > 1 else (sources[0] if sources else "local")),
+                }
+            )
+        class_list.sort(key=lambda c: c["samples"], reverse=True)
         return {
             "recordings": recordings,
+            "items": class_list,
             "versions": versions,
             "has_unversioned": has_unversioned,
-            "classes": sorted(classes.values(), key=lambda c: c["samples"], reverse=True),
+            "classes": class_list,
             "total_recordings": len(recordings),
+            "total_items": len(class_list),
             "total_samples": sum(r["samples"] for r in recordings),
             "influx_error": influx_error,
         }
@@ -406,6 +436,86 @@ class Collector:
                 if len(rows) < limit:
                     rows.append(row)
         return {"file": safe, "columns": header, "rows": rows, "total": total, "limit": limit}
+
+    def item_spellings(self, item: str) -> dict:
+        key = canonical_item(item)
+        spellings = {}
+        local = self.list_recordings()
+        local_sessions = {row["session"] for row in local if row.get("session")}
+        for row in local:
+            name = (row.get("item") or "").strip()
+            if canonical_item(name) == key:
+                spellings[name] = spellings.get(name, 0) + int(row.get("samples") or 0)
+        if self.influx.enabled:
+            for row in self.influx.list_sessions():
+                if row.get("session") in local_sessions:
+                    continue
+                name = (row.get("item") or "").strip()
+                if canonical_item(name) == key:
+                    spellings[name] = spellings.get(name, 0) + int(row.get("samples") or 0)
+        label = (item or "").strip()
+        if label and not spellings:
+            spellings[label] = 1
+        elif label:
+            spellings.setdefault(label, 0)
+        return spellings
+
+    def item_aliases(self, item: str) -> List[str]:
+        return sorted(self.item_spellings(item))
+
+    def preview_item(self, item: str, limit: int = 200) -> dict:
+        label = (item or "").strip()
+        if not label:
+            raise ValueError("item name is required")
+        spellings = self.item_spellings(label)
+        aliases = sorted(spellings)
+        display = pick_display_name(spellings) or label
+        if self.influx.enabled:
+            preview = self.influx.preview_item(label, limit, aliases=aliases)
+            if preview.get("rows"):
+                preview["item"] = display
+                self._rewrite_preview_item(preview, display)
+                return preview
+        matches = [
+            row for row in self.list_recordings()
+            if canonical_item(row.get("item") or "") == canonical_item(label)
+        ]
+        if not matches:
+            raise FileNotFoundError(label)
+        columns = None
+        rows = []
+        total = 0
+        for rec in matches:
+            chunk = self.preview_recording(rec["file"], limit=20_000)
+            if columns is None:
+                columns = list(chunk.get("columns") or [])
+            for row in chunk.get("rows") or []:
+                total += 1
+                if len(rows) < limit:
+                    aligned = list(row[: len(columns)])
+                    if len(aligned) < len(columns):
+                        aligned.extend([""] * (len(columns) - len(aligned)))
+                    rows.append(aligned)
+        preview = {
+            "item": display,
+            "source": "local",
+            "columns": columns or [],
+            "rows": rows,
+            "total": total,
+            "limit": limit,
+        }
+        self._rewrite_preview_item(preview, display)
+        return preview
+
+    @staticmethod
+    def _rewrite_preview_item(preview: dict, display: str) -> None:
+        columns = preview.get("columns") or []
+        if "item" not in columns:
+            return
+        idx = columns.index("item")
+        for row in preview.get("rows") or []:
+            if idx < len(row):
+                row[idx] = display
 
     def delete_recording(self, filename: str) -> dict:
         if is_cloud_recording(filename):
@@ -440,24 +550,36 @@ class Collector:
         label = (item or "").strip()
         if not label:
             raise ValueError("item name is required")
+        key = canonical_item(label)
         with self._lock:
-            if self.session and self.session.item == label:
+            if self.session and canonical_item(self.session.item) == key:
                 raise ValueError("cannot delete the item that is recording now — stop it first")
-        matches = [row for row in self.list_recordings() if row["item"] == label]
-        influx = self.influx.delete_item(label)
+        aliases = self.item_aliases(label)
+        display = pick_display_name(self.item_spellings(label)) or label
+        matches = [
+            row for row in self.list_recordings()
+            if canonical_item(row.get("item") or "") == key
+        ]
+        influx_results = []
+        last_influx = {"ok": False, "skipped": True}
+        for alias in aliases or [label]:
+            last_influx = self.influx.delete_item(alias)
+            influx_results.append(last_influx)
+        influx_ok = any(result.get("ok") for result in influx_results)
         removed = []
         for row in matches:
             path = os.path.join(self.settings.data_dir, row["file"])
             os.remove(path)
             removed.append(row["file"])
-        if not removed and not influx.get("ok"):
+        if not removed and not influx_ok:
             raise FileNotFoundError(label)
         return {
             "deleted": removed,
-            "item": label,
+            "item": display,
+            "aliases": aliases,
             "kind": "item",
             "count": len(removed),
-            "influx": influx,
+            "influx": last_influx,
         }
 
     def recording_path(self, filename: str) -> str:

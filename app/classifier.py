@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .config import Settings
+from .labels import unify_item_labels, unify_ranking
 from .influx import InfluxWriter, _clean_tag, make_influx_client, numeric_field_predicate
 
 log = logging.getLogger(__name__)
@@ -522,7 +523,7 @@ class SmellClassifier:
         if len(features) < 3:
             return None, []
         frame = raw[features + ["item"]].copy()
-        frame["item"] = frame["item"].astype(str).str.strip()
+        frame["item"] = unify_item_labels(frame["item"].tolist())
         frame = frame[frame["item"] != ""]
         frame = frame.dropna()
         if frame.empty:
@@ -737,9 +738,10 @@ class SmellClassifier:
             key=lambda item: item["confidence"],
             reverse=True,
         )
+        item, confidence, ranking = unify_ranking(ranking, str(label))
         result = {
-            "item": str(label),
-            "confidence": ranking[0]["confidence"] if ranking else 0.0,
+            "item": item,
+            "confidence": confidence,
             "ranking": ranking,
         }
         with self._lock:

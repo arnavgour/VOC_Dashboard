@@ -69,6 +69,19 @@ def _clean_tag(value) -> str:
     return "" if text in ("", "nan", "None", "<NA>") else text
 
 
+def _json_cell(value):
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if value is None or (isinstance(value, float) and value != value):
+        return ""
+    if hasattr(value, "item") and not isinstance(value, (bytes, str)):
+        try:
+            return value.item()
+        except (ValueError, AttributeError):
+            pass
+    return value
+
+
 def numeric_field_predicate(field_names: Iterable[str]) -> str:
     """Flux predicate that keeps only numeric sensor fields.
 
@@ -296,61 +309,72 @@ class InfluxWriter:
         rows.sort(key=lambda r: r["session"], reverse=True)
         return rows
 
-    def preview_session(self, session_id: str, limit: int = 200) -> dict:
-        session_id = (session_id or "").strip()
-        if not session_id:
-            raise ValueError("session id is required")
+    def _preview_tagged(self, tag_filter: str, limit: int = 200) -> dict:
         bucket = json.dumps(self.settings.influx_bucket)
         meas = json.dumps(self.settings.influx_measurement)
-        sid = json.dumps(session_id)
         lookback = self.settings.data_lookback
         fields = numeric_field_predicate(self.settings.field_names)
         query = (
             f"from(bucket: {bucket})\n"
             f"  |> range(start: -{lookback})\n"
-            f"  |> filter(fn: (r) => r._measurement == {meas} and r.session == {sid} and {fields})\n"
+            f"  |> filter(fn: (r) => r._measurement == {meas} and {tag_filter} and {fields})\n"
             "  |> toFloat()\n"
             '  |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
+            "  |> group()\n"
             '  |> sort(columns: ["_time"])\n'
             f"  |> limit(n: {int(limit)})\n"
         )
         frame = self.query_data_frame(query)
         if frame is None:
-            raise RuntimeError(self.last_query_error or f"could not query session {session_id}")
+            raise RuntimeError(self.last_query_error or "could not query samples")
         versions = self.session_versions(lookback)
-        version = versions.get(session_id, "")
         skip = {"result", "table", "_start", "_stop"}
         columns = [c for c in frame.columns if c not in skip]
-        if version and "version" not in columns:
+        if "version" not in columns:
             columns.append("version")
         rows = []
         for _, rec in frame.iterrows():
+            session_id = _clean_tag(rec["session"] if "session" in rec.index else "")
             row = []
             for col in columns:
                 if col == "version":
-                    value = version or _clean_tag(rec[col] if col in rec.index else "")
+                    value = versions.get(session_id, "")
+                    if not value and col in rec.index:
+                        value = _clean_tag(rec[col])
                 else:
-                    value = rec[col]
-                    if hasattr(value, "isoformat"):
-                        value = value.isoformat()
-                    elif value is None or (isinstance(value, float) and value != value):
-                        value = ""
-                    elif hasattr(value, "item") and not isinstance(value, (bytes, str)):
-                        try:
-                            value = value.item()
-                        except (ValueError, AttributeError):
-                            pass
+                    value = _json_cell(rec[col])
                 row.append(value)
             rows.append(row)
         return {
-            "file": f"cloud.{session_id}.csv",
             "source": "cloud",
-            "version": version,
             "columns": columns,
             "rows": rows,
             "total": len(rows),
             "limit": limit,
         }
+
+    def preview_session(self, session_id: str, limit: int = 200) -> dict:
+        session_id = (session_id or "").strip()
+        if not session_id:
+            raise ValueError("session id is required")
+        preview = self._preview_tagged(f"r.session == {json.dumps(session_id)}", limit)
+        preview["file"] = f"cloud.{session_id}.csv"
+        preview["version"] = self.session_versions().get(session_id, "")
+        return preview
+
+    def preview_item(self, item: str, limit: int = 200, aliases: Optional[List[str]] = None) -> dict:
+        item = (item or "").strip()
+        names = [str(name).strip() for name in (aliases or [item]) if str(name).strip()]
+        if not names:
+            raise ValueError("item name is required")
+        if len(names) == 1:
+            tag_filter = f"r.item == {json.dumps(names[0])}"
+        else:
+            inner = " or ".join(f"r.item == {json.dumps(name)}" for name in names)
+            tag_filter = f"({inner})"
+        preview = self._preview_tagged(tag_filter, limit)
+        preview["item"] = item
+        return preview
 
     @staticmethod
     def _delete_window() -> tuple:

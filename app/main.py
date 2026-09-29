@@ -273,6 +273,43 @@ def get_recordings(version: Optional[str] = None, unversioned: bool = False):
     return collector.dataset_summary(version, unversioned)
 
 
+@app.get("/api/items/{name}/download")
+def download_item(name: str):
+    try:
+        preview = collector.preview_item(name, limit=20_000)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="item not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    import csv
+    import io
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(preview.get("columns") or [])
+    writer.writerows(preview.get("rows") or [])
+    filename = f"{name}.csv"
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/items/{name}")
+def get_item_preview(name: str, limit: int = 200):
+    try:
+        return collector.preview_item(name, limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="item not found")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
 @app.get("/api/recordings/{filename}")
 def get_recording_preview(filename: str, limit: int = 200):
     try:

@@ -24,6 +24,7 @@ let recording = false;
 let switching = false;
 let knownFields = [];
 let selectedFile = null;
+let selectedItem = null;
 const rateWindow = [];
 
 function esc(value) {
@@ -334,7 +335,7 @@ async function refreshRecordings() {
     ? "?unversioned=true"
     : selectedVersion ? `?version=${encodeURIComponent(selectedVersion)}` : "";
   const data = await (await fetch(`/api/recordings${query}`)).json();
-  const rows = data.recordings || data;
+  const rows = data.items || data.classes || [];
   versionSelect.innerHTML = "";
   versionSelect.appendChild(new Option("All versions", ""));
   (data.versions || []).forEach((version) => {
@@ -352,27 +353,28 @@ async function refreshRecordings() {
   rows.forEach((r) => {
     items.add(r.item);
     const tr = document.createElement("tr");
-    tr.dataset.file = r.file;
-    if (r.file === selectedFile) tr.classList.add("active");
+    tr.dataset.item = r.item;
+    if (r.item === selectedItem) tr.classList.add("active");
+    const versionLabel = (r.versions && r.versions.length) ? r.versions.join(", ") : (r.version || "Unversioned");
     tr.innerHTML = `
       <td>${esc(r.item)}</td>
-      <td>${esc(r.session || "—")}</td>
-      <td>${esc(r.version || "Unversioned")}</td>
+      <td>${r.recordings ?? "—"}</td>
+      <td>${esc(versionLabel)}</td>
       <td>${r.samples ?? "—"}</td>
-      <td>${r.source === "cloud" ? "cloud" : `${((r.size || 0) / 1024).toFixed(1)} kB`}</td>
-      <td>${r.modified ? new Date(r.modified * 1000).toLocaleString() : "—"}</td>
-      <td><button type="button" class="danger" data-del-file="${esc(r.file)}" data-del-item="${esc(r.item)}">Delete</button></td>
+      <td>${esc(r.source || "—")}</td>
+      <td>${r.last_modified ? new Date(r.last_modified * 1000).toLocaleString() : "—"}</td>
+      <td><button type="button" class="danger" data-del-item="${esc(r.item)}">Delete</button></td>
     `;
     tr.addEventListener("click", (ev) => {
       if (ev.target.closest("button")) return;
-      showPreview(r.file, r.item);
+      showItemPreview(r.item, r.samples);
     });
     body.appendChild(tr);
   });
-  body.querySelectorAll("[data-del-file]").forEach((btn) => {
+  body.querySelectorAll("[data-del-item]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      deleteSession(btn.dataset.delFile, btn.dataset.delItem);
+      deleteItem(btn.dataset.delItem);
     });
   });
 
@@ -384,10 +386,10 @@ async function refreshRecordings() {
   if (data.influx_error && !rows.length) {
     summary.textContent = `InfluxDB query failed: ${data.influx_error}`;
   } else if (data.influx_error) {
-    summary.textContent = `${data.total_recordings ?? rows.length} recordings · ${data.total_samples ?? 0} labelled samples (cloud query error: ${data.influx_error})`;
+    summary.textContent = `${data.total_items ?? rows.length} names · ${data.total_samples ?? 0} labelled samples (cloud query error: ${data.influx_error})`;
   } else {
     summary.textContent = rows.length
-      ? `${data.total_recordings ?? rows.length} recordings · ${data.total_samples ?? 0} labelled samples`
+      ? `${data.total_items ?? rows.length} names · ${data.total_samples ?? 0} labelled samples`
       : selectedVersion ? "No recordings for this version" : "No recordings yet";
   }
 
@@ -396,7 +398,11 @@ async function refreshRecordings() {
   (data.classes || []).forEach((c) => {
     const chip = document.createElement("span");
     chip.className = "chip";
-    chip.innerHTML = `${esc(c.item)} <strong>${c.samples}</strong> · ${c.recordings} run${c.recordings === 1 ? "" : "s"} <button type="button" class="danger" data-del-item="${esc(c.item)}" title="Delete all sessions for this item">✕</button>`;
+    chip.innerHTML = `${esc(c.item)} <strong>${c.samples}</strong> · ${c.recordings} run${c.recordings === 1 ? "" : "s"} <button type="button" class="danger" data-del-item="${esc(c.item)}" title="Delete all samples for this name">✕</button>`;
+    chip.addEventListener("click", (ev) => {
+      if (ev.target.closest("button")) return;
+      showItemPreview(c.item, c.samples);
+    });
     chips.appendChild(chip);
   });
   chips.querySelectorAll("[data-del-item]").forEach((btn) => {
@@ -423,34 +429,35 @@ async function refreshVersions() {
   }
 }
 
-async function showPreview(filename, item) {
-  selectedFile = filename;
+async function showItemPreview(item, sampleCount) {
+  selectedItem = item;
   document.querySelectorAll("#recordings tr").forEach((tr) => {
-    tr.classList.toggle("active", tr.dataset.file === filename);
+    tr.classList.toggle("active", tr.dataset.item === item);
   });
-  const response = await fetch(`/api/recordings/${encodeURIComponent(filename)}`);
+  const response = await fetch(`/api/items/${encodeURIComponent(item)}`);
   const preview = await response.json().catch(() => ({}));
   const link = document.getElementById("preview-download");
   const del = document.getElementById("preview-delete");
   if (!response.ok || preview.rows == null) {
     document.getElementById("preview-title").textContent = `${item} · unavailable`;
     document.getElementById("preview-note").textContent =
-      preview.detail || preview.error || `Could not load this session (${response.status}).`;
+      preview.detail || preview.error || `Could not load “${item}” (${response.status}).`;
     link.classList.add("hidden");
     del.classList.remove("hidden");
-    del.onclick = () => deleteSession(filename, item);
+    del.onclick = () => deleteItem(item);
     document.getElementById("preview-head").innerHTML = "";
     document.getElementById("preview-body").innerHTML = "";
     return;
   }
-  const versionNote = preview.version ? ` · ${preview.version}` : "";
-  document.getElementById("preview-title").textContent = `${item}${versionNote} · ${preview.total} rows`;
-  link.href = `/api/recordings/${encodeURIComponent(filename)}/download`;
+  const shown = preview.total ?? (preview.rows || []).length;
+  const all = sampleCount ?? shown;
+  document.getElementById("preview-title").textContent = `${item} · ${all} samples`;
+  link.href = `/api/items/${encodeURIComponent(item)}/download`;
   link.classList.remove("hidden");
   del.classList.remove("hidden");
-  del.onclick = () => deleteSession(filename, item);
+  del.onclick = () => deleteItem(item);
   document.getElementById("preview-note").textContent =
-    preview.total > preview.limit ? `Showing first ${preview.limit} of ${preview.total} samples.` : `${preview.total} samples in this session.`;
+    shown < all ? `Showing first ${shown} of ${all} samples for this name.` : `${shown} samples for this name.`;
 
   const head = document.getElementById("preview-head");
   head.innerHTML = `<tr>${(preview.columns || []).map((c) => `<th>${esc(c)}</th>`).join("")}</tr>`;
@@ -493,7 +500,7 @@ async function deleteSession(filename, item) {
 
 async function deleteItem(item) {
   if (!item) return;
-  if (!confirm(`Delete ALL sessions for “${item}”? Local CSVs and InfluxDB points with this item tag will be removed.`)) return;
+  if (!confirm(`Delete ALL samples named “${item}”? Local CSVs and InfluxDB points with this item tag will be removed.`)) return;
   const resp = await fetch("/api/delete/item", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -507,7 +514,7 @@ async function deleteItem(item) {
   if (body.influx && body.influx.error) {
     alert(`Removed locally. InfluxDB delete failed: ${body.influx.error}`);
   }
-  selectedFile = null;
+  selectedItem = null;
   document.getElementById("preview-title").textContent = "Select a recording";
   document.getElementById("preview-download").classList.add("hidden");
   document.getElementById("preview-delete").classList.add("hidden");

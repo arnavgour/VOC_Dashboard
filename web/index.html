@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=human1">
+  <link rel="stylesheet" href="/static/style.css?v=byname1">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
 <body>
@@ -133,12 +133,12 @@
             <table>
               <thead>
                 <tr>
-                  <th>Item</th>
-                  <th>Session</th>
+                  <th>Name</th>
+                  <th>Runs</th>
                   <th>Version</th>
                   <th>Samples</th>
-                  <th>Size</th>
-                  <th>Saved</th>
+                  <th>Source</th>
+                  <th>Last saved</th>
                   <th></th>
                 </tr>
               </thead>
@@ -150,7 +150,7 @@
               <h3 id="preview-title">Select a recording</h3>
               <div class="preview-actions">
                 <a id="preview-download" class="ghost hidden" href="#">CSV</a>
-                <button id="preview-delete" class="ghost danger hidden" type="button">Delete session</button>
+                <button id="preview-delete" class="ghost danger hidden" type="button">Delete name</button>
               </div>
             </div>
             <div class="table-wrap tall">
@@ -159,12 +159,12 @@
                 <tbody id="preview-body"></tbody>
               </table>
             </div>
-            <p id="preview-note" class="hint">Click a row to inspect samples. Delete removes that session from training.</p>
+            <p id="preview-note" class="hint">Click a name to inspect every sample with that label. Delete removes that name from training.</p>
           </div>
         </div>
       </section>
     </section>
   </main>
-  <script src="/static/app.js?v=human1"></script>
+  <script src="/static/app.js?v=byname1"></script>
 </body>
 </html>
