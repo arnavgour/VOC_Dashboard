@@ -4,6 +4,7 @@ import logging
 import math
 import queue
 import random
+import sys
 import threading
 import time
 from typing import Callable, Dict, List, Optional
@@ -19,6 +20,8 @@ RawCallback = Callable[[str], None]
 
 
 SEEED_VID = 0x2886  # Seeed Studio, i.e. the Wio Terminal
+WIO_SETTLE_S = 2.0  # USB CDC open resets the Wio; display.py waits this long too
+ACK_LINES = {"OK", "ACK", "READY", "PONG"}
 
 
 def _scan_ports() -> List[Dict[str, object]]:
@@ -73,6 +76,25 @@ def list_ports(timeout_s: float = 4.0) -> List[Dict[str, object]]:
     return holder[0] if holder else []
 
 
+def resolve_serial_port(preferred: str = "") -> str:
+    """COM6 from a Windows .env is not a real device on macOS/Linux."""
+    preferred = (preferred or "").strip()
+    ports = list_ports()
+    devices = {p["device"] for p in ports}
+    if preferred in devices:
+        return preferred
+    windows_com = preferred.upper().startswith("COM") and preferred[3:].isdigit()
+    if windows_com and sys.platform != "win32":
+        log.warning("SERIAL_PORT=%s is a Windows name; picking a USB serial device instead", preferred)
+        preferred = ""
+    if preferred:
+        return preferred
+    for p in ports:
+        if p.get("likely"):
+            return str(p["device"])
+    return preferred
+
+
 def _looks_like_header(parts: List[str]) -> bool:
     for part in parts:
         try:
@@ -107,6 +129,8 @@ class SerialSource(threading.Thread):
         self.on_status = on_status
         self._stop = threading.Event()
         self._out: "queue.Queue[str]" = queue.Queue(maxsize=32)
+        self._ack_count = 0
+        self._sample_count = 0
 
     def stop(self) -> None:
         self._stop.set()
@@ -128,9 +152,20 @@ class SerialSource(threading.Thread):
                 handle = serial.Serial(
                     self.port,
                     self.baud,
-                    timeout=1,
+                    timeout=0.2,
                     write_timeout=1,
                 )
+                # Opening USB serial resets the Wio. Commands sent during boot
+                # are dropped (LCD,on never arrives). display.py waits 2s first.
+                if self._stop.wait(WIO_SETTLE_S):
+                    break
+                try:
+                    handle.reset_input_buffer()
+                    handle.reset_output_buffer()
+                except (serial.SerialException, OSError):
+                    pass
+                self._ack_count = 0
+                self._sample_count = 0
                 self.on_status("connected", None)
                 self._read_loop(handle)
             except (serial.SerialException, OSError) as exc:
@@ -173,6 +208,17 @@ class SerialSource(threading.Thread):
             self._handle_line(line)
 
     def _handle_line(self, line: str) -> None:
+        token = line.strip()
+        if token.upper() in ACK_LINES:
+            self._ack_count += 1
+            if self._ack_count >= 2 and self._sample_count == 0:
+                self.on_status(
+                    "connected",
+                    "Wio replies OK but is not sending sensor CSV. Flash "
+                    "wio_terminal/voc_sensor.ino (LCD + VOC in one sketch), "
+                    "then close Serial Monitor / display.py and reconnect USB.",
+                )
+            return
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 2:
             return
@@ -187,6 +233,9 @@ class SerialSource(threading.Thread):
             values = [float(p) for p in parts]
         except ValueError:
             return
+        self._sample_count += 1
+        if self._sample_count == 1:
+            self.on_status("connected", None)
         self.on_sample(dict(zip(self.columns, values)))
 
 

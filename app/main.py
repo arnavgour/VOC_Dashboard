@@ -19,7 +19,7 @@ from .classifier import SmellClassifier
 from .collector import Collector, is_cloud_recording
 from .config import settings
 from .influx import InfluxWriter
-from .serial_source import SerialSource, SimulatedSource, list_ports
+from .serial_source import SerialSource, SimulatedSource, list_ports, resolve_serial_port
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("voc")
@@ -117,6 +117,7 @@ def _start_source(mode: str, port: Optional[str] = None) -> None:
     else:
         if port:
             settings.serial_port = port
+        settings.serial_port = resolve_serial_port(settings.serial_port)
         if not settings.serial_port:
             on_status("error", "no serial port selected")
             return
@@ -278,6 +279,8 @@ def get_recording_preview(filename: str, limit: int = 200):
         raise HTTPException(status_code=400, detail=str(exc))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="recording not found")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 def _delete_recording(filename: str) -> dict:
@@ -331,6 +334,8 @@ def download_recording(filename: str):
             raise HTTPException(status_code=404, detail="recording not found")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
         import csv
         import io
 

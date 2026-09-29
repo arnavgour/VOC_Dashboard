@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .config import Settings
-from .influx import make_influx_client
+from .influx import InfluxWriter, _clean_tag, make_influx_client, numeric_field_predicate
 
 log = logging.getLogger(__name__)
 
@@ -350,29 +350,30 @@ class SmellClassifier:
             return _pandas().DataFrame()
 
         lookback = self.settings.train_lookback
+        fields = numeric_field_predicate(self.settings.field_names)
         query = (
-            f'from(bucket: "{self.settings.influx_bucket}")\n'
+            f"from(bucket: {json.dumps(self.settings.influx_bucket)})\n"
             f"  |> range(start: -{lookback})\n"
-            f'  |> filter(fn: (r) => r._measurement == "{self.settings.influx_measurement}")\n'
+            f"  |> filter(fn: (r) => r._measurement == {json.dumps(self.settings.influx_measurement)} and {fields})\n"
             "  |> toFloat()\n"
-            f'  |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
+            '  |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
         )
-        if version:
-            query += f"  |> filter(fn: (r) => r.version == {json.dumps(version)})\n"
-        try:
-            with make_influx_client(self.settings) as client:
-                result = client.query_api().query_data_frame(query)
-        except Exception as exc:
-            log.warning("influx query for training failed: %s", exc)
+        writer = InfluxWriter(self.settings)
+        result = writer.query_data_frame(query)
+        if result is None:
+            log.warning("influx query for training failed: %s", writer.last_query_error)
+            return _pandas().DataFrame()
+        if getattr(result, "empty", True):
             return _pandas().DataFrame()
 
-        if isinstance(result, list):
-            pd = _pandas()
-            if not result:
-                return pd.DataFrame()
-            return pd.concat(result, ignore_index=True)
-        if result is None or result.empty:
-            return _pandas().DataFrame()
+        versions = writer.session_versions(lookback)
+        if versions and "session" in result.columns:
+            result = result.copy()
+            result["version"] = [versions.get(_clean_tag(s), "") for s in result["session"]]
+        if version:
+            if "version" not in result.columns:
+                return _pandas().DataFrame()
+            result = result[result["version"].astype(str).str.strip() == version]
         return result
 
     def _prepare(self, raw, version: Optional[str] = None):

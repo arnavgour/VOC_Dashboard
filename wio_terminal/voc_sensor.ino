@@ -1,14 +1,21 @@
 /*
- * Wio Terminal -> USB serial CSV, for the VOC Dashboard.
+ * Flash THIS sketch onto the Wio Terminal (Arduino IDE → Seeed Wio Terminal).
  *
- * Prints newline-delimited sensor CSV. The PC may write commands back:
- *   LCD,on          turn the screen on (Classify tab)
- *   LCD,off         blank the screen and cut the backlight
- *   PRED,label,55.0 show the live smell prediction
+ * One firmware does both jobs:
+ *   - USB CSV samples for the dashboard:  temp,humd,pres,co2,voc1,voc2,no2,eth,co
+ *   - LCD commands from the PC (Classify tab / display.py)
  *
- * Flash this sketch with the Seeed Wio Terminal board package
- * (TFT_eSPI / Seeed_Arduino_LCD is bundled). Replace readSensors()
- * with your real BME / SGP / MiCS calls.
+ *   LCD,on              screen on, "Listening"
+ *   LCD,off             backlight off
+ *   LCD,Hello World     show that text (display.py)
+ *   PRED,coffee,87.3    dashboard prediction
+ *   PRED,Arnav 87.3%    display.py prediction
+ *
+ * Do not flash a display-only sketch. Those reply "OK" and never send sensor CSV,
+ * so the dashboard graphs stay empty. Close Arduino Serial Monitor and display.py
+ * before starting the Python app — USB serial is exclusive.
+ *
+ * Replace readSensors() with your real Grove / BME / SGP / MiCS reads.
  */
 
 #include "TFT_eSPI.h"
@@ -25,28 +32,29 @@ String lastPredItem = "";
 float lastPredConf = -1;
 
 struct Reading {
-  float temp;   // degC
-  float humd;   // %RH
-  float pres;   // kPa
-  float co2;    // ppm (eCO2)
-  float voc1;   // raw VOC counts
-  float voc2;   // VOC index / ratio
-  float no2;    // ppm
-  float eth;    // ppm
-  float co;     // ppm
+  float temp;
+  float humd;
+  float pres;
+  float co2;
+  float voc1;
+  float voc2;
+  float no2;
+  float eth;
+  float co;
 };
 
 void readSensors(Reading &r) {
-  // TODO: replace with real sensor reads, e.g. BME680 + SGP30/41 + MiCS-6814.
+  // TODO: paste the sensor reads from your working VOC sketch here.
+  // Dummy values only prove that USB CSV and the LCD share one firmware.
   r.temp = 30.21;
   r.humd = 41.10;
   r.pres = 101.75;
-  r.co2  = 11267;
-  r.voc1 = 32881;
-  r.voc2 = 2.49;
-  r.no2  = 2.05;
-  r.eth  = 2.71;
-  r.co   = 2.76;
+  r.co2  = 400;
+  r.voc1 = 37;
+  r.voc2 = 1.08;
+  r.no2  = 0.81;
+  r.eth  = 0.63;
+  r.co   = 0.90;
 }
 
 void setBacklight(bool on) {
@@ -74,12 +82,11 @@ void drawClassify(const String &item, float conf) {
   tft.drawString(label, 160, 100, 4);
 
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.drawString(String(conf, 0) + "%", 160, 148, 4);
-
-  int bar = (int)constrain(conf * 2.8, 0.0, 280.0);
-  tft.drawRect(20, 200, 280, 16, 0x4208);
-  if (bar > 0) {
-    tft.fillRect(20, 200, bar, 16, TFT_CYAN);
+  if (conf > 0) {
+    tft.drawString(String(conf, 0) + "%", 160, 148, 4);
+    int bar = (int)constrain(conf * 2.8, 0.0, 280.0);
+    tft.drawRect(20, 200, 280, 16, 0x4208);
+    if (bar > 0) tft.fillRect(20, 200, bar, 16, TFT_CYAN);
   }
 }
 
@@ -88,7 +95,6 @@ void enableLcd() {
   lastPredItem = "";
   lastPredConf = -1;
   setBacklight(true);
-  drawClassify("Listening", 0);
 }
 
 void disableLcd() {
@@ -99,24 +105,70 @@ void disableLcd() {
   setBacklight(false);
 }
 
+float parseConf(String token) {
+  token.trim();
+  token.replace("%", "");
+  return token.toFloat();
+}
+
+void handlePred(const String &payload) {
+  String item;
+  float conf = 0;
+  int comma = payload.lastIndexOf(',');
+  int space = payload.lastIndexOf(' ');
+  if (comma >= 0) {
+    item = payload.substring(0, comma);
+    conf = parseConf(payload.substring(comma + 1));
+  } else if (space >= 0) {
+    String maybe = payload.substring(space + 1);
+    maybe.trim();
+    maybe.replace("%", "");
+    bool numeric = maybe.length() && (isDigit(maybe.charAt(0)) || maybe.charAt(0) == '.');
+    if (numeric) {
+      item = payload.substring(0, space);
+      conf = maybe.toFloat();
+    } else {
+      item = payload;
+    }
+  } else {
+    item = payload;
+  }
+  item.trim();
+  if (!lcdOn) enableLcd();
+  if (item.length() == 0) item = "Listening";
+  drawClassify(item, conf);
+}
+
 void handleCommand(const String &line) {
   if (line == "LCD,on") {
     enableLcd();
+    drawClassify("Listening", 0);
     return;
   }
   if (line == "LCD,off") {
     disableLcd();
     return;
   }
-  if (!line.startsWith("PRED,")) return;
-
-  int c1 = line.indexOf(',');
-  int c2 = line.indexOf(',', c1 + 1);
-  if (c1 < 0) return;
-  String item = (c2 > c1) ? line.substring(c1 + 1, c2) : line.substring(c1 + 1);
-  float conf = (c2 > c1) ? line.substring(c2 + 1).toFloat() : 0;
-  if (!lcdOn) enableLcd();
-  drawClassify(item, conf);
+  if (line.startsWith("LCD,")) {
+    String text = line.substring(4);
+    text.trim();
+    if (text.length() == 0 || text == "on") {
+      enableLcd();
+      drawClassify("Listening", 0);
+      return;
+    }
+    if (text == "off") {
+      disableLcd();
+      return;
+    }
+    enableLcd();
+    drawClassify(text, 0);
+    return;
+  }
+  if (line.startsWith("PRED,")) {
+    handlePred(line.substring(5));
+  }
+  // Never Serial.println("OK") — the dashboard would show OK instead of VOC CSV.
 }
 
 void pollSerial() {
@@ -132,17 +184,30 @@ void pollSerial() {
   }
 }
 
+void printCsv(const Reading &r) {
+  Serial.print(r.temp, 2); Serial.print(',');
+  Serial.print(r.humd, 2); Serial.print(',');
+  Serial.print(r.pres, 2); Serial.print(',');
+  Serial.print(r.co2,  0); Serial.print(',');
+  Serial.print(r.voc1, 0); Serial.print(',');
+  Serial.print(r.voc2, 2); Serial.print(',');
+  Serial.print(r.no2,  2); Serial.print(',');
+  Serial.print(r.eth,  2); Serial.print(',');
+  Serial.println(r.co, 2);
+}
+
 void setup() {
-  Serial.begin(115200);
-  while (!Serial) {
-    delay(10);
-  }
   tft.begin();
   tft.setRotation(3);
   tft.fillScreen(TFT_BLACK);
   setBacklight(false);
 
-  delay(200);
+  Serial.begin(115200);
+  unsigned long t0 = millis();
+  while (!Serial && millis() - t0 < 4000) {
+    delay(10);
+  }
+  delay(100);
   Serial.println("temp,humd,pres,co2,voc1,voc2,no2,eth,co");
 }
 
@@ -158,14 +223,6 @@ void loop() {
 
   Reading r;
   readSensors(r);
-
-  Serial.print(r.temp, 2); Serial.print(',');
-  Serial.print(r.humd, 2); Serial.print(',');
-  Serial.print(r.pres, 2); Serial.print(',');
-  Serial.print(r.co2,  0); Serial.print(',');
-  Serial.print(r.voc1, 0); Serial.print(',');
-  Serial.print(r.voc2, 2); Serial.print(',');
-  Serial.print(r.no2,  2); Serial.print(',');
-  Serial.print(r.eth,  2); Serial.print(',');
-  Serial.println(r.co, 2);
+  pollSerial();
+  printCsv(r);
 }

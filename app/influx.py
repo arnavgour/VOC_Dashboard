@@ -64,6 +64,24 @@ def escape_key(value: str) -> str:
     return value.replace("\\", "\\\\").replace(",", r"\,").replace("=", r"\=").replace(" ", r"\ ")
 
 
+def _clean_tag(value) -> str:
+    text = "" if value is None else str(value).strip()
+    return "" if text in ("", "nan", "None", "<NA>") else text
+
+
+def numeric_field_predicate(field_names: Iterable[str]) -> str:
+    """Flux predicate that keeps only numeric sensor fields.
+
+    Version is stored as a string field. Passing it through toFloat() fails with
+    'cannot convert string "v1" to Float' on InfluxDB Cloud.
+    """
+    names = [name for name in field_names if name and name != "version"]
+    if not names:
+        return 'r._field != "version"'
+    inner = " or ".join(f"r._field == {json.dumps(name)}" for name in names)
+    return f"({inner})"
+
+
 def build_line(
     measurement: str,
     tags: Dict[str, str],
@@ -205,6 +223,35 @@ class InfluxWriter:
             return pd.concat(result, ignore_index=True)
         return result
 
+    def session_versions(self, lookback: Optional[str] = None) -> Dict[str, str]:
+        """Map session id -> version string from the version *field* (not a tag).
+
+        InfluxDB Cloud serverless only indexes tags `item` and `session`. Version
+        is written as a string field, so it must be queried separately.
+        """
+        if not self.enabled:
+            return {}
+        bucket = json.dumps(self.settings.influx_bucket)
+        meas = json.dumps(self.settings.influx_measurement)
+        window = lookback or self.settings.data_lookback
+        query = (
+            f"from(bucket: {bucket})\n"
+            f"  |> range(start: -{window})\n"
+            f'  |> filter(fn: (r) => r._measurement == {meas} and r._field == "version")\n'
+            '  |> group(columns: ["session"])\n'
+            "  |> last()\n"
+        )
+        frame = self.query_data_frame(query)
+        if frame is None or getattr(frame, "empty", True) or "_value" not in frame.columns:
+            return {}
+        out: Dict[str, str] = {}
+        for _, rec in frame.iterrows():
+            session_id = _clean_tag(rec.get("session"))
+            version = _clean_tag(rec.get("_value"))
+            if session_id and version:
+                out[session_id] = version
+        return out
+
     def list_sessions(self) -> List[dict]:
         """One row per item+session in the cloud bucket."""
         if not self.enabled:
@@ -222,11 +269,12 @@ class InfluxWriter:
         frame = self.query_data_frame(query)
         if frame is None or getattr(frame, "empty", True):
             return []
+        versions = self.session_versions(lookback)
         rows = []
         for _, rec in frame.iterrows():
-            item = str(rec.get("item") or "").strip()
-            session_id = str(rec.get("session") or "").strip()
-            if session_id in ("", "nan", "None"):
+            item = _clean_tag(rec.get("item"))
+            session_id = _clean_tag(rec.get("session"))
+            if not session_id:
                 continue
             samples = rec.get("_value")
             try:
@@ -239,7 +287,7 @@ class InfluxWriter:
                     "source": "cloud",
                     "item": item or "unlabelled",
                     "session": session_id,
-                    "version": "",
+                    "version": versions.get(session_id, ""),
                     "samples": samples,
                     "size": 0,
                     "modified": None,
@@ -256,10 +304,11 @@ class InfluxWriter:
         meas = json.dumps(self.settings.influx_measurement)
         sid = json.dumps(session_id)
         lookback = self.settings.data_lookback
+        fields = numeric_field_predicate(self.settings.field_names)
         query = (
             f"from(bucket: {bucket})\n"
             f"  |> range(start: -{lookback})\n"
-            f"  |> filter(fn: (r) => r._measurement == {meas} and r.session == {sid})\n"
+            f"  |> filter(fn: (r) => r._measurement == {meas} and r.session == {sid} and {fields})\n"
             "  |> toFloat()\n"
             '  |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
             '  |> sort(columns: ["_time"])\n'
@@ -267,24 +316,36 @@ class InfluxWriter:
         )
         frame = self.query_data_frame(query)
         if frame is None:
-            raise FileNotFoundError(session_id)
+            raise RuntimeError(self.last_query_error or f"could not query session {session_id}")
+        versions = self.session_versions(lookback)
+        version = versions.get(session_id, "")
         skip = {"result", "table", "_start", "_stop"}
         columns = [c for c in frame.columns if c not in skip]
+        if version and "version" not in columns:
+            columns.append("version")
         rows = []
         for _, rec in frame.iterrows():
             row = []
             for col in columns:
-                value = rec[col]
-                if hasattr(value, "isoformat"):
-                    row.append(value.isoformat())
-                elif value is None or (isinstance(value, float) and value != value):
-                    row.append("")
+                if col == "version":
+                    value = version or _clean_tag(rec[col] if col in rec.index else "")
                 else:
-                    row.append(value)
+                    value = rec[col]
+                    if hasattr(value, "isoformat"):
+                        value = value.isoformat()
+                    elif value is None or (isinstance(value, float) and value != value):
+                        value = ""
+                    elif hasattr(value, "item") and not isinstance(value, (bytes, str)):
+                        try:
+                            value = value.item()
+                        except (ValueError, AttributeError):
+                            pass
+                row.append(value)
             rows.append(row)
         return {
             "file": f"cloud.{session_id}.csv",
             "source": "cloud",
+            "version": version,
             "columns": columns,
             "rows": rows,
             "total": len(rows),

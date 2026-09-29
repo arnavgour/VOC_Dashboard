@@ -417,12 +417,25 @@ async function showPreview(filename, item) {
   document.querySelectorAll("#recordings tr").forEach((tr) => {
     tr.classList.toggle("active", tr.dataset.file === filename);
   });
-  const preview = await (await fetch(`/api/recordings/${encodeURIComponent(filename)}`)).json();
-  document.getElementById("preview-title").textContent = `${item} · ${preview.total} rows`;
+  const response = await fetch(`/api/recordings/${encodeURIComponent(filename)}`);
+  const preview = await response.json().catch(() => ({}));
   const link = document.getElementById("preview-download");
+  const del = document.getElementById("preview-delete");
+  if (!response.ok || preview.rows == null) {
+    document.getElementById("preview-title").textContent = `${item} · unavailable`;
+    document.getElementById("preview-note").textContent =
+      preview.detail || preview.error || `Could not load this session (${response.status}).`;
+    link.classList.add("hidden");
+    del.classList.remove("hidden");
+    del.onclick = () => deleteSession(filename, item);
+    document.getElementById("preview-head").innerHTML = "";
+    document.getElementById("preview-body").innerHTML = "";
+    return;
+  }
+  const versionNote = preview.version ? ` · ${preview.version}` : "";
+  document.getElementById("preview-title").textContent = `${item}${versionNote} · ${preview.total} rows`;
   link.href = `/api/recordings/${encodeURIComponent(filename)}/download`;
   link.classList.remove("hidden");
-  const del = document.getElementById("preview-delete");
   del.classList.remove("hidden");
   del.onclick = () => deleteSession(filename, item);
   document.getElementById("preview-note").textContent =
