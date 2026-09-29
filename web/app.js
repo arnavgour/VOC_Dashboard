@@ -21,6 +21,8 @@ const sampleHistory = [];
 const tiles = {};
 let chartMode = "parameter";
 let recording = false;
+let pendingSession = null;
+let reviewBusy = false;
 let switching = false;
 let knownFields = [];
 let selectedFile = null;
@@ -193,22 +195,23 @@ function applyStatus(s) {
     document.getElementById("port-select").disabled = sim;
   }
 
-  const influx = document.getElementById("pill-influx");
-  if (!s.influx.enabled) {
-    influx.textContent = "Cloud";
-    influx.className = "stat bad";
-    influx.title = "Influx not configured";
-  } else if (s.influx.last_error || s.influx.last_query_error) {
-    influx.textContent = "Cloud";
-    influx.className = "stat bad";
-    influx.title = s.influx.last_error || s.influx.last_query_error;
+  const cloud = s.cloud || s.influx || {};
+  const pill = document.getElementById("pill-influx");
+  if (!cloud.enabled) {
+    pill.textContent = "Cloud";
+    pill.className = "stat bad";
+    pill.title = "Supabase is not configured";
+  } else if (cloud.last_error || cloud.last_query_error) {
+    pill.textContent = "Cloud";
+    pill.className = "stat bad";
+    pill.title = cloud.last_error || cloud.last_query_error;
   } else {
-    influx.textContent = "Cloud";
-    influx.className = "stat good";
-    influx.title = `${s.influx.written} written`;
+    pill.textContent = "Cloud";
+    pill.className = "stat good";
+    pill.title = `${cloud.written} written · ${cloud.measurement || "supabase"}`;
   }
 
-  setRecording(s.recording, s.session);
+  setRecording(s.recording, s.session, s.pending);
   if (s.columns) ensureTiles(s.columns);
   if (s.raw_tail) {
     const raw = document.getElementById("raw");
@@ -218,28 +221,43 @@ function applyStatus(s) {
   if (s.model) renderModel(s.model);
 }
 
-function setRecording(on, session) {
-  const wasRecording = recording;
-  recording = on;
+function setRecording(on, session, pending) {
+  recording = Boolean(on);
+  pendingSession = recording ? null : (pending || null);
+  if (!pendingSession) reviewBusy = false;
   const btn = document.getElementById("btn-record");
   const state = document.getElementById("rec-state");
   const dot = document.getElementById("rec-dot");
-  btn.textContent = on ? "Stop recording" : "Start recording";
-  btn.className = on ? "recording" : "primary";
-  dot.className = on ? "dot live" : "dot idle";
-  document.querySelector('.tab[data-tab="capture"]')?.classList.toggle("rec-mark", on);
-  if (on && session) {
+  const recordRow = document.getElementById("record-row");
+  const reviewRow = document.getElementById("review-row");
+  const saveBtn = document.getElementById("btn-save");
+  const rejectBtn = document.getElementById("btn-reject");
+  btn.textContent = recording ? "Stop recording" : "Start recording";
+  btn.className = recording ? "recording" : "primary";
+  document.querySelector('.tab[data-tab="capture"]')?.classList.toggle("rec-mark", recording);
+  recordRow.classList.toggle("hidden", Boolean(pendingSession));
+  reviewRow.classList.toggle("hidden", !pendingSession);
+  if (recording && session) {
     const limit = session.duration_s ? ` / ${session.duration_s}s` : "";
     state.textContent = `Recording “${session.item}” — ${session.samples} samples, ${session.elapsed_s}s${limit}`;
     state.className = "rec-live";
+    dot.className = "dot live";
+  } else if (pendingSession) {
+    const count = pendingSession.samples ?? 0;
+    state.textContent = count
+      ? `Save “${pendingSession.item}”? ${count} samples, ${pendingSession.elapsed_s}s — not stored until you save.`
+      : `No samples captured for “${pendingSession.item}”. Reject to discard.`;
+    state.className = "rec-pending";
+    dot.className = "dot pending";
+    if (pendingSession.item && !document.getElementById("item").value.trim()) {
+      document.getElementById("item").value = pendingSession.item;
+    }
+    saveBtn.disabled = count === 0 || reviewBusy;
+    rejectBtn.disabled = reviewBusy;
   } else {
     state.textContent = "Idle — nothing is being saved.";
     state.className = "rec-idle";
-  }
-  if (wasRecording && !on) {
-    document.getElementById("item").value = "";
-    document.getElementById("notes").value = "";
-    refreshRecordings();
+    dot.className = "dot idle";
   }
 }
 
@@ -383,10 +401,11 @@ async function refreshRecordings() {
   items.forEach((i) => list.appendChild(Object.assign(document.createElement("option"), { value: i })));
 
   const summary = document.getElementById("library-summary");
-  if (data.influx_error && !rows.length) {
-    summary.textContent = `InfluxDB query failed: ${data.influx_error}`;
-  } else if (data.influx_error) {
-    summary.textContent = `${data.total_items ?? rows.length} names · ${data.total_samples ?? 0} labelled samples (cloud query error: ${data.influx_error})`;
+  const cloudError = data.cloud_error || data.influx_error;
+  if (cloudError && !rows.length) {
+    summary.textContent = `Database query failed: ${cloudError}`;
+  } else if (cloudError) {
+    summary.textContent = `${data.total_items ?? rows.length} names · ${data.total_samples ?? 0} labelled samples (cloud query error: ${cloudError})`;
   } else {
     summary.textContent = rows.length
       ? `${data.total_items ?? rows.length} names · ${data.total_samples ?? 0} labelled samples`
@@ -472,7 +491,7 @@ async function showItemPreview(item, sampleCount) {
 
 async function deleteSession(filename, item) {
   if (!filename) return;
-  if (!confirm(`Delete this session${item ? ` for “${item}”` : ""}? Local CSV and matching InfluxDB points (session tag) will be removed.`)) return;
+  if (!confirm(`Delete this session${item ? ` for “${item}”` : ""}? Local CSV and matching cloud rows will be removed.`)) return;
   const resp = await fetch("/api/delete/recording", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -483,8 +502,9 @@ async function deleteSession(filename, item) {
     alert(body.detail || "Could not delete session");
     return;
   }
-  if (body.influx && body.influx.error) {
-    alert(`Removed locally. InfluxDB delete failed: ${body.influx.error}`);
+  const cloudResult = body.cloud || body.influx;
+  if (cloudResult && cloudResult.error) {
+    alert(`Removed locally. Database delete failed: ${cloudResult.error}`);
   }
   if (selectedFile === filename) {
     selectedFile = null;
@@ -500,7 +520,7 @@ async function deleteSession(filename, item) {
 
 async function deleteItem(item) {
   if (!item) return;
-  if (!confirm(`Delete ALL samples named “${item}”? Local CSVs and InfluxDB points with this item tag will be removed.`)) return;
+  if (!confirm(`Delete ALL samples named “${item}”? Local CSVs and matching cloud rows will be removed.`)) return;
   const resp = await fetch("/api/delete/item", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -511,8 +531,9 @@ async function deleteItem(item) {
     alert(body.detail || "Could not delete item");
     return;
   }
-  if (body.influx && body.influx.error) {
-    alert(`Removed locally. InfluxDB delete failed: ${body.influx.error}`);
+  const cloudResult = body.cloud || body.influx;
+  if (cloudResult && cloudResult.error) {
+    alert(`Removed locally. Database delete failed: ${cloudResult.error}`);
   }
   selectedItem = null;
   document.getElementById("preview-title").textContent = "Select a recording";
@@ -607,9 +628,10 @@ document.getElementById("btn-record").addEventListener("click", async () => {
     await fetch("/api/record/stop", { method: "POST" });
     return;
   }
+  if (pendingSession) return;
   const item = document.getElementById("item").value.trim();
   if (!item) {
-    alert("Enter the item / smell you are measuring first — it becomes the InfluxDB `item` tag.");
+    alert("Enter the item / smell you are measuring first — it becomes the cloud `item` label.");
     document.getElementById("item").focus();
     return;
   }
@@ -625,6 +647,40 @@ document.getElementById("btn-record").addEventListener("click", async () => {
     }),
   });
   if (!resp.ok) alert((await resp.json()).detail);
+});
+
+document.getElementById("btn-save").addEventListener("click", async () => {
+  const btn = document.getElementById("btn-save");
+  if (btn.disabled) return;
+  reviewBusy = true;
+  btn.disabled = true;
+  document.getElementById("btn-reject").disabled = true;
+  const resp = await fetch("/api/record/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      item: document.getElementById("item").value.trim() || null,
+      notes: document.getElementById("notes").value,
+      version: document.getElementById("version").value.trim() || null,
+    }),
+  });
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    reviewBusy = false;
+    btn.disabled = false;
+    document.getElementById("btn-reject").disabled = false;
+    alert(body.detail || "Could not save recording");
+    return;
+  }
+  refreshRecordings();
+});
+
+document.getElementById("btn-reject").addEventListener("click", async () => {
+  if (reviewBusy) return;
+  reviewBusy = true;
+  document.getElementById("btn-save").disabled = true;
+  document.getElementById("btn-reject").disabled = true;
+  await fetch("/api/record/reject", { method: "POST" });
 });
 
 document.getElementById("btn-train").addEventListener("click", async () => {
@@ -659,7 +715,10 @@ function connect() {
     const msg = JSON.parse(ev.data);
     if (msg.type === "sample") pushSample(msg.t, msg.values, msg.prediction);
     else if (msg.type === "status_full") applyStatus(msg.status);
-    else if (msg.type === "session") setRecording(msg.recording, msg.session);
+    else if (msg.type === "session") {
+      setRecording(msg.recording, msg.session, msg.pending);
+      if (msg.saved) refreshRecordings();
+    }
     else if (msg.type === "model") renderModel(msg.model);
   };
   ws.onclose = () => setTimeout(connect, 2000);

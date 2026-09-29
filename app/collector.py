@@ -1,9 +1,9 @@
-"""Ties a sample source, the label/session state, the CSV archive and InfluxDB
-together.
+"""Ties a sample source, the label/session state, the CSV archive and the
+cloud database together.
 
-Samples always stream to the dashboard. They are only archived to CSV and
-written to InfluxDB while a labelled recording session is active, so you can
-watch the sensors settle before committing data to a smell.
+Samples always stream to the dashboard. A labelled session only buffers them in
+memory. CSV and Supabase writes happen after the user clicks Save; Reject (or
+starting over without saving) drops the take.
 """
 
 import csv
@@ -13,10 +13,10 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .config import Settings
-from .influx import InfluxWriter, build_line
+from .store import CloudStore, build_point
 from .labels import canonical_item, pick_display_name
 from .wio_lcd import PING_INTERVAL_S, WioLcd
 
@@ -46,13 +46,17 @@ class Session:
     version: str = ""
     notes: str = ""
     started_at: float = field(default_factory=time.time)
+    stopped_at: Optional[float] = None
     duration_s: Optional[float] = None
     samples: int = 0
     csv_path: Optional[str] = None
+    columns: List[str] = field(default_factory=list)
+    rows: List[Tuple[int, Dict[str, float]]] = field(default_factory=list)
 
     @property
     def elapsed(self) -> float:
-        return time.time() - self.started_at
+        end = self.stopped_at if self.stopped_at is not None else time.time()
+        return end - self.started_at
 
     @property
     def expired(self) -> bool:
@@ -73,13 +77,15 @@ class Session:
 
 
 class Collector:
-    def __init__(self, settings: Settings, influx: InfluxWriter):
+    def __init__(self, settings: Settings, cloud: CloudStore):
         self.settings = settings
-        self.influx = influx
+        self.cloud = cloud
+        self.influx = cloud
         self.broadcast: Optional[Callable[[dict], None]] = None
 
         self._lock = threading.Lock()
         self.session: Optional[Session] = None
+        self.pending: Optional[Session] = None
         self.item: str = ""          # label staged for the next recording
         self.notes: str = ""
         self.columns: List[str] = list(settings.field_names)
@@ -107,11 +113,11 @@ class Collector:
             self.item = item.strip()
             if notes is not None:
                 self.notes = notes.strip()
-            # Relabelling mid-recording would mix two smells in one session.
-            if self.session:
-                self.session.item = self.item
+            target = self.session or self.pending
+            if target:
+                target.item = self.item
                 if notes is not None:
-                    self.session.notes = self.notes
+                    target.notes = self.notes
 
     def start_session(
         self, item: Optional[str] = None, notes: Optional[str] = None,
@@ -121,7 +127,7 @@ class Collector:
         if not label:
             raise ValueError("an item/smell label is required before recording")
 
-        self.stop_session()
+        self.abandon_unsaved()
         with self._lock:
             self.item = label
             if notes is not None:
@@ -132,26 +138,127 @@ class Collector:
                 version=(version or "").strip(),
                 notes=self.notes,
                 duration_s=duration_s,
+                columns=list(self.columns),
             )
-            self._open_csv(session)
             self.session = session
             return session
 
-    def stop_session(self) -> Optional[Session]:
+    def finish_recording(self) -> Optional[Session]:
+        """Stop capturing and hold the take until Save or Reject."""
         with self._lock:
             session = self.session
             self.session = None
-            self.item = ""
-            self.notes = ""
-            self._close_csv()
-        if session and self.on_session_end:
+            if session:
+                session.stopped_at = time.time()
+                if self.pending is not None and self.pending is not session:
+                    log.info(
+                        "discarding previous unsaved recording '%s' (%s samples)",
+                        self.pending.item, self.pending.samples,
+                    )
+                self.pending = session
+            else:
+                session = self.pending
+        if session and self.broadcast:
+            self.broadcast(
+                {
+                    "type": "session",
+                    "session": None,
+                    "recording": False,
+                    "pending": session.as_dict(),
+                }
+            )
+        return session
+
+    def commit_pending(
+        self,
+        item: Optional[str] = None,
+        notes: Optional[str] = None,
+        version: Optional[str] = None,
+    ) -> Optional[Session]:
+        with self._lock:
+            session = self.pending
+            if session is None:
+                return None
+            if item is not None and item.strip():
+                session.item = item.strip()
+                self.item = session.item
+            if notes is not None:
+                session.notes = notes.strip()
+                self.notes = session.notes
+            if version is not None:
+                session.version = version.strip()
+        try:
+            if session.rows:
+                self._persist_session(session)
+        except Exception:
+            log.exception("failed to save recording '%s'", session.item)
+            raise
+        with self._lock:
+            if self.pending is session:
+                self.pending = None
+        log.info(
+            "saved recording '%s' (%s samples, session %s) -> %s",
+            session.item, session.samples, session.session_id, session.csv_path,
+        )
+        if self.on_session_end:
             self.on_session_end(session)
         return session
+
+    def reject_pending(self) -> Optional[Session]:
+        with self._lock:
+            session = self.pending
+            self.pending = None
+        if session:
+            log.info(
+                "rejected recording '%s' (%s samples, session %s)",
+                session.item, session.samples, session.session_id,
+            )
+            if self.broadcast:
+                self.broadcast(
+                    {
+                        "type": "session",
+                        "session": None,
+                        "recording": False,
+                        "pending": None,
+                        "discarded": session.as_dict(),
+                    }
+                )
+        return session
+
+    def abandon_unsaved(self) -> None:
+        """Drop an in-progress take and any unsaved review (new start, source change, shutdown)."""
+        with self._lock:
+            live = self.session
+            pending = self.pending
+            self.session = None
+            self.pending = None
+            self._close_csv()
+        dropped = live or pending
+        if live:
+            log.info("discarded in-progress recording '%s' (%s samples)", live.item, live.samples)
+        if pending:
+            log.info("discarded unsaved recording '%s' (%s samples)", pending.item, pending.samples)
+        if dropped and self.broadcast:
+            self.broadcast(
+                {
+                    "type": "session",
+                    "session": None,
+                    "recording": False,
+                    "pending": None,
+                    "discarded": dropped.as_dict(),
+                }
+            )
+
+    def stop_session(self) -> Optional[Session]:
+        """Compatibility: end without saving (source switch / shutdown)."""
+        self.abandon_unsaved()
+        return None
 
     # -- sample ingestion --------------------------------------------------
     def on_sample(self, sample: Dict[str, float]) -> None:
         timestamp_ns = time.time_ns()
-        tags: Optional[Dict[str, str]] = None
+        recording = False
+        item = None
         expired = False
 
         with self._lock:
@@ -160,35 +267,17 @@ class Collector:
             self.last_sample_at = timestamp_ns / 1e9
             if list(sample.keys()) != self.columns:
                 self.columns = list(sample.keys())
-            expired = bool(self.session and self.session.expired)
-
-        if expired:
-            self.stop_session()
-
-        with self._lock:
             session = self.session
             if session:
                 session.samples += 1
-                self._write_csv_row(timestamp_ns, session, sample)
-                tags = {"item": session.item, "session": session.session_id}
+                session.rows.append((timestamp_ns, dict(sample)))
+                recording = True
+                item = session.item
+                expired = session.expired
 
-        if tags:
-            try:
-                fields = dict(sample)
-                if session.version:
-                    fields["version"] = session.version
-                self.influx.enqueue(
-                    build_line(
-                        self.settings.influx_measurement,
-                        tags,
-                        fields,
-                        self.settings.int_fields,
-                        timestamp_ns,
-                        self.settings.influx_precision,
-                    )
-                )
-            except ValueError as exc:
-                log.warning("skipping sample: %s", exc)
+        if expired:
+            self.finish_recording()
+            recording = False
 
         prediction = self.predict_fn(sample) if self.predict_fn else None
         if self.lcd_enabled:
@@ -200,8 +289,8 @@ class Collector:
                     "type": "sample",
                     "t": timestamp_ns / 1e9,
                     "values": sample,
-                    "recording": tags is not None,
-                    "item": tags["item"] if tags else None,
+                    "recording": recording,
+                    "item": item,
                     "prediction": prediction,
                 }
             )
@@ -266,27 +355,58 @@ class Collector:
         self._lcd_ping_thread = None
 
     # -- CSV archive -------------------------------------------------------
-    def _open_csv(self, session: Session) -> None:
+    def _persist_session(self, session: Session) -> None:
+        columns = list(session.columns or self.columns)
+        for _, sample in session.rows:
+            for key in sample:
+                if key not in columns:
+                    columns.append(key)
+        self._open_csv(session, columns)
+        try:
+            for timestamp_ns, sample in session.rows:
+                self._write_csv_row(timestamp_ns, session, sample, columns)
+        finally:
+            self._close_csv()
+        for timestamp_ns, sample in session.rows:
+            try:
+                self.influx.enqueue(
+                    build_point(
+                        self.settings.measurement,
+                        session.item,
+                        session.session_id,
+                        session.version,
+                        sample,
+                        self.settings.int_fields,
+                        timestamp_ns,
+                    )
+                )
+            except ValueError as exc:
+                log.warning("skipping sample: %s", exc)
+
+    def _open_csv(self, session: Session, columns: Optional[List[str]] = None) -> None:
         os.makedirs(self.settings.data_dir, exist_ok=True)
         filename = f"{slugify(session.item)}.{session.session_id}.csv"
         path = os.path.join(self.settings.data_dir, filename)
+        cols = list(columns or session.columns or self.columns)
         try:
             self._csv_file = open(path, "w", newline="", encoding="utf-8")
         except OSError as exc:
             log.error("could not open %s: %s", path, exc)
             self._csv_file = None
-            return
+            raise
         self._csv_writer = csv.writer(self._csv_file)
-        self._csv_writer.writerow(["timestamp_ns", "item", "session", "version"] + self.columns)
+        self._csv_writer.writerow(["timestamp_ns", "item", "session", "version"] + cols)
         session.csv_path = path
 
-    def _write_csv_row(self, timestamp_ns: int, session: Session, sample: Dict) -> None:
+    def _write_csv_row(
+        self, timestamp_ns: int, session: Session, sample: Dict, columns: Optional[List[str]] = None,
+    ) -> None:
         if not self._csv_writer:
             return
+        cols = columns or session.columns or self.columns
         row = [timestamp_ns, session.item, session.session_id, session.version]
-        row += [sample.get(col, "") for col in self.columns]
+        row += [sample.get(col, "") for col in cols]
         self._csv_writer.writerow(row)
-        self._csv_file.flush()
 
     def _close_csv(self) -> None:
         if self._csv_file:
@@ -315,8 +435,10 @@ class Collector:
                 "last_sample": self.last_sample,
                 "recording": self.session is not None,
                 "session": self.session.as_dict() if self.session else None,
-                "influx": self.influx.status(),
-                "measurement": self.settings.influx_measurement,
+                "pending": self.pending.as_dict() if self.pending else None,
+                "cloud": self.cloud.status(),
+                "influx": self.cloud.status(),
+                "measurement": self.settings.measurement,
                 "int_fields": self.settings.int_fields,
                 "raw_tail": self.raw_tail[-15:],
                 "lcd": {"enabled": self.lcd_enabled, "protocol": "takeover"},
@@ -351,9 +473,9 @@ class Collector:
         all_recordings = self.list_recordings()
         local_sessions = {row["session"] for row in all_recordings if row.get("session")}
         influx_error = None
-        if self.influx.enabled:
-            cloud = self.influx.list_sessions()
-            influx_error = self.influx.last_query_error
+        if self.cloud.enabled:
+            cloud = self.cloud.list_sessions()
+            influx_error = self.cloud.last_query_error
             for row in cloud:
                 if row["session"] in local_sessions:
                     continue
@@ -412,6 +534,7 @@ class Collector:
             "total_items": len(class_list),
             "total_samples": sum(r["samples"] for r in recordings),
             "influx_error": influx_error,
+            "cloud_error": influx_error,
         }
 
     def preview_recording(self, filename: str, limit: int = 200) -> dict:
@@ -522,12 +645,13 @@ class Collector:
             session_id = cloud_session_id(filename)
             influx = self.influx.delete_session(session_id)
             if not influx.get("ok") and not influx.get("skipped"):
-                raise ValueError(influx.get("error") or "InfluxDB delete failed")
+                raise ValueError(influx.get("error") or "database delete failed")
             return {
                 "deleted": filename,
                 "kind": "session",
                 "session": session_id,
                 "influx": influx,
+                "cloud": influx,
             }
         path = self.recording_path(filename)
         with self._lock:
@@ -535,6 +659,10 @@ class Collector:
                 current = os.path.abspath(self.session.csv_path)
                 if os.path.abspath(path) == current:
                     raise ValueError("cannot delete the session that is recording now — stop it first")
+            if self.pending and self.pending.csv_path:
+                current = os.path.abspath(self.pending.csv_path)
+                if os.path.abspath(path) == current:
+                    raise ValueError("cannot delete a recording that is waiting to be saved")
         item, session_id, _, _ = self._inspect_csv(path, os.path.basename(path))
         influx = self.influx.delete_session(session_id)
         os.remove(path)
@@ -544,6 +672,7 @@ class Collector:
             "item": item,
             "session": session_id,
             "influx": influx,
+            "cloud": influx,
         }
 
     def delete_item(self, item: str) -> dict:
@@ -554,6 +683,8 @@ class Collector:
         with self._lock:
             if self.session and canonical_item(self.session.item) == key:
                 raise ValueError("cannot delete the item that is recording now — stop it first")
+            if self.pending and canonical_item(self.pending.item) == key:
+                raise ValueError("cannot delete a name that is waiting to be saved — save or reject first")
         aliases = self.item_aliases(label)
         display = pick_display_name(self.item_spellings(label)) or label
         matches = [
@@ -580,6 +711,7 @@ class Collector:
             "kind": "item",
             "count": len(removed),
             "influx": last_influx,
+            "cloud": last_influx,
         }
 
     def recording_path(self, filename: str) -> str:

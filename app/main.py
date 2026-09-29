@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from .classifier import SmellClassifier
 from .collector import Collector, is_cloud_recording
 from .config import settings
-from .influx import InfluxWriter
+from .store import CloudStore
 from .serial_source import SerialSource, SimulatedSource, list_ports, resolve_serial_port
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -26,9 +26,9 @@ log = logging.getLogger("voc")
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 
-influx = InfluxWriter(settings)
+cloud = CloudStore(settings)
 classifier = SmellClassifier(settings)
-collector = Collector(settings, influx)
+collector = Collector(settings, cloud)
 collector.predict_fn = classifier.predict
 
 _clients: Set[WebSocket] = set()
@@ -145,7 +145,13 @@ async def lifespan(app: FastAPI):
 
     def _on_session_end(session) -> None:
         _broadcast_from_thread(
-            {"type": "session", "session": None, "recording": False, "stopped": session.as_dict()}
+            {
+                "type": "session",
+                "session": None,
+                "recording": False,
+                "pending": None,
+                "saved": session.as_dict(),
+            }
         )
         if session.samples > 0:
             classifier.train_async(
@@ -156,9 +162,9 @@ async def lifespan(app: FastAPI):
     collector.on_session_end = _on_session_end
 
     os.makedirs(settings.data_dir, exist_ok=True)
-    influx.start()
-    if not influx.enabled:
-        log.warning("InfluxDB is not configured; data will only be saved to CSV")
+    cloud.start()
+    if not cloud.enabled:
+        log.warning("Supabase is not configured; data will only be saved to CSV")
     if not classifier.ready:
         classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
 
@@ -170,7 +176,7 @@ async def lifespan(app: FastAPI):
     fanout.cancel()
     _stop_source()
     collector.stop_session()
-    influx.stop()
+    cloud.stop()
 
 
 app = FastAPI(title="VOC Dashboard", lifespan=lifespan)
@@ -191,6 +197,12 @@ class RecordBody(BaseModel):
     item: Optional[str] = None
     notes: Optional[str] = None
     duration_s: Optional[float] = None
+    version: Optional[str] = None
+
+
+class SaveBody(BaseModel):
+    item: Optional[str] = None
+    notes: Optional[str] = None
     version: Optional[str] = None
 
 
@@ -257,15 +269,32 @@ def post_record_start(body: RecordBody):
         session = collector.start_session(body.item, body.notes, body.duration_s, body.version)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    log.info("recording '%s' -> %s", session.item, session.csv_path)
-    _broadcast_from_thread({"type": "session", "session": session.as_dict(), "recording": True})
+    log.info("recording '%s' session %s", session.item, session.session_id)
+    _broadcast_from_thread({"type": "session", "session": session.as_dict(), "recording": True, "pending": None})
     return session.as_dict()
 
 
 @app.post("/api/record/stop")
 def post_record_stop():
-    session = collector.stop_session()
+    session = collector.finish_recording()
     return session.as_dict() if session else {"stopped": False}
+
+
+@app.post("/api/record/save")
+def post_record_save(body: SaveBody = SaveBody()):
+    try:
+        session = collector.commit_pending(body.item, body.notes, body.version)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    if session is None:
+        raise HTTPException(status_code=400, detail="no recording to save")
+    return session.as_dict()
+
+
+@app.post("/api/record/reject")
+def post_record_reject():
+    session = collector.reject_pending()
+    return session.as_dict() if session else {"rejected": False}
 
 
 @app.get("/api/recordings")

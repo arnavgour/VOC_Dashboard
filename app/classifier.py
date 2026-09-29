@@ -1,11 +1,10 @@
 """Train a RandomForest smell classifier from labelled recordings.
 
 Local CSVs are the primary source (they are written immediately when a session
-stops). If InfluxDB is configured, those points are merged in as well so a
-bucket filled from another machine still trains the same model.
+is saved). If Supabase is configured, those points are merged in as well so a
+database filled from another machine still trains the same model.
 """
 
-import json
 import logging
 import os
 import threading
@@ -14,7 +13,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .config import Settings
 from .labels import unify_item_labels, unify_ranking
-from .influx import InfluxWriter, _clean_tag, make_influx_client, numeric_field_predicate
+from .store import CloudStore
 
 log = logging.getLogger(__name__)
 
@@ -454,54 +453,15 @@ class SmellClassifier:
         return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
     def list_versions(self) -> List[str]:
-        if not self.settings.influx_configured:
-            return []
-        query = (
-            f"from(bucket: {json.dumps(self.settings.influx_bucket)})\n"
-            f"  |> range(start: -{self.settings.data_lookback})\n"
-            f'  |> filter(fn: (r) => r._measurement == {json.dumps(self.settings.influx_measurement)} and r._field == "version")\n'
-            '  |> keep(columns: ["_value"])\n'
-            '  |> distinct(column: "_value")\n'
-        )
-        try:
-            with make_influx_client(self.settings) as client:
-                result = client.query_api().query_data_frame(query)
-        except Exception as exc:
-            log.warning("influx version query failed: %s", exc)
-            return []
+        return CloudStore(self.settings).list_versions()
 
-        pd = _pandas()
-        if isinstance(result, list):
-            result = pd.concat(result, ignore_index=True) if result else pd.DataFrame()
-        if result is None or result.empty or "_value" not in result.columns:
-            return []
-        return sorted({str(value).strip() for value in result["_value"] if pd.notna(value) and str(value).strip()})
-
-    def _load_influx(self, version: Optional[str] = None):
-        if not self.settings.influx_configured:
+    def _load_cloud(self, version: Optional[str] = None):
+        store = CloudStore(self.settings)
+        result = store.load_training_frame(version)
+        if result is None or getattr(result, "empty", True):
+            if store.last_query_error:
+                log.warning("cloud query for training failed: %s", store.last_query_error)
             return _pandas().DataFrame()
-
-        lookback = self.settings.train_lookback
-        fields = numeric_field_predicate(self.settings.field_names)
-        query = (
-            f"from(bucket: {json.dumps(self.settings.influx_bucket)})\n"
-            f"  |> range(start: -{lookback})\n"
-            f"  |> filter(fn: (r) => r._measurement == {json.dumps(self.settings.influx_measurement)} and {fields})\n"
-            "  |> toFloat()\n"
-            '  |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
-        )
-        writer = InfluxWriter(self.settings)
-        result = writer.query_data_frame(query)
-        if result is None:
-            log.warning("influx query for training failed: %s", writer.last_query_error)
-            return _pandas().DataFrame()
-        if getattr(result, "empty", True):
-            return _pandas().DataFrame()
-
-        versions = writer.session_versions(lookback)
-        if versions and "session" in result.columns:
-            result = result.copy()
-            result["version"] = [versions.get(_clean_tag(s), "") for s in result["session"]]
         if version:
             if "version" not in result.columns:
                 return _pandas().DataFrame()
@@ -547,8 +507,8 @@ class SmellClassifier:
     def _train_unlocked(self, version: Optional[str] = None, human_dataset: bool = False) -> dict:
         pd = _pandas()
         csv_df = self._load_csv()
-        influx_df = self._load_influx(version)
-        parts = [p for p in (csv_df, influx_df) if p is not None and not p.empty]
+        cloud_df = self._load_cloud(version)
+        parts = [p for p in (csv_df, cloud_df) if p is not None and not p.empty]
         raw = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
         trim_stats = {"dropped": 0, "kept": 0 if raw is None else int(len(raw)), "sessions_trimmed": 0, "sessions_full": 0}
         if human_dataset and raw is not None and not raw.empty:
@@ -664,7 +624,8 @@ class SmellClassifier:
                 "backend": backend,
                 "scaling": scaler.summary(),
                 "csv_rows": int(len(csv_df)) if csv_df is not None and not csv_df.empty else 0,
-                "influx_rows": int(len(influx_df)) if influx_df is not None and not influx_df.empty else 0,
+                "cloud_rows": int(len(cloud_df)) if cloud_df is not None and not cloud_df.empty else 0,
+                "influx_rows": int(len(cloud_df)) if cloud_df is not None and not cloud_df.empty else 0,
                 "human_dataset": human_dataset,
                 "trim": trim_stats,
             }

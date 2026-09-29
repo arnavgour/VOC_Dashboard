@@ -6,7 +6,7 @@
 # pandas==2.2.3
 # scikit-learn==1.6.1
 # joblib==1.4.2
-# influxdb-client==1.48.0
+# psycopg2-binary==2.9.10
 
 fastapi
 uvicorn[standard]
@@ -16,4 +16,4 @@ python-dotenv
 pandas
 scikit-learn
 joblib
-influxdb-client
+psycopg2-binary

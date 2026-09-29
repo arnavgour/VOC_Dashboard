@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=byname1">
+  <link rel="stylesheet" href="/static/style.css?v=supabase1">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
 <body>
@@ -20,7 +20,7 @@
     </nav>
     <div class="nav-status">
       <span class="stat" id="pill-source" title="Serial">Serial</span>
-      <span class="stat" id="pill-influx" title="Influx">Cloud</span>
+      <span class="stat" id="pill-influx" title="Supabase">Cloud</span>
       <span class="stat" id="pill-model" title="Model">Model</span>
       <span class="stat" id="pill-rate">0 Hz</span>
     </div>
@@ -55,7 +55,7 @@
             <span>Version</span>
             <input id="version" placeholder="optional, e.g. v1.2" autocomplete="off">
           </label>
-          <div class="capture-row">
+          <div class="capture-row" id="record-row">
             <label class="field compact">
               <span>Auto-stop</span>
               <select id="duration">
@@ -69,6 +69,10 @@
             <button id="btn-record" class="primary">Start recording</button>
           </div>
           <p id="rec-state" class="rec-idle">Idle — nothing is being saved.</p>
+          <div id="review-row" class="review-row hidden">
+            <button id="btn-save" class="primary" type="button">Save</button>
+            <button id="btn-reject" class="reject" type="button">Reject</button>
+          </div>
         </article>
         <section class="panel raw-panel">
           <h2>Raw serial</h2>
@@ -165,6 +169,6 @@
       </section>
     </section>
   </main>
-  <script src="/static/app.js?v=byname1"></script>
+  <script src="/static/app.js?v=supabase1"></script>
 </body>
 </html>
