@@ -11,12 +11,12 @@ from typing import List, Optional, Set
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .classifier import SmellClassifier
-from .collector import Collector
+from .collector import Collector, is_cloud_recording
 from .config import settings
 from .influx import InfluxWriter
 from .serial_source import SerialSource, SimulatedSource, list_ports
@@ -324,6 +324,25 @@ def delete_item(name: str):
 
 @app.get("/api/recordings/{filename}/download")
 def download_recording(filename: str):
+    if is_cloud_recording(filename):
+        try:
+            preview = collector.preview_recording(filename, limit=20_000)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="recording not found")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        import csv
+        import io
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(preview.get("columns") or [])
+        writer.writerows(preview.get("rows") or [])
+        return Response(
+            buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
     try:
         path = collector.recording_path(filename)
     except ValueError as exc:

@@ -197,10 +197,10 @@ function applyStatus(s) {
     influx.textContent = "Cloud";
     influx.className = "stat bad";
     influx.title = "Influx not configured";
-  } else if (s.influx.last_error) {
+  } else if (s.influx.last_error || s.influx.last_query_error) {
     influx.textContent = "Cloud";
     influx.className = "stat bad";
-    influx.title = s.influx.last_error;
+    influx.title = s.influx.last_error || s.influx.last_query_error;
   } else {
     influx.textContent = "Cloud";
     influx.className = "stat good";
@@ -348,7 +348,7 @@ async function refreshRecordings() {
       <td>${esc(r.session || "—")}</td>
       <td>${esc(r.version || "Unversioned")}</td>
       <td>${r.samples ?? "—"}</td>
-      <td>${((r.size || 0) / 1024).toFixed(1)} kB</td>
+      <td>${r.source === "cloud" ? "cloud" : `${((r.size || 0) / 1024).toFixed(1)} kB`}</td>
       <td>${r.modified ? new Date(r.modified * 1000).toLocaleString() : "—"}</td>
       <td><button type="button" class="danger" data-del-file="${esc(r.file)}" data-del-item="${esc(r.item)}">Delete</button></td>
     `;
@@ -370,9 +370,15 @@ async function refreshRecordings() {
   items.forEach((i) => list.appendChild(Object.assign(document.createElement("option"), { value: i })));
 
   const summary = document.getElementById("library-summary");
-  summary.textContent = rows.length
-    ? `${data.total_recordings ?? rows.length} recordings · ${data.total_samples ?? 0} labelled samples`
-    : selectedVersion ? "No recordings for this version" : "No recordings yet";
+  if (data.influx_error && !rows.length) {
+    summary.textContent = `InfluxDB query failed: ${data.influx_error}`;
+  } else if (data.influx_error) {
+    summary.textContent = `${data.total_recordings ?? rows.length} recordings · ${data.total_samples ?? 0} labelled samples (cloud query error: ${data.influx_error})`;
+  } else {
+    summary.textContent = rows.length
+      ? `${data.total_recordings ?? rows.length} recordings · ${data.total_samples ?? 0} labelled samples`
+      : selectedVersion ? "No recordings for this version" : "No recordings yet";
+  }
 
   const chips = document.getElementById("class-chips");
   chips.innerHTML = "";

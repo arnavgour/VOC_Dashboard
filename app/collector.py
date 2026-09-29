@@ -23,6 +23,16 @@ log = logging.getLogger(__name__)
 SAFE_LABEL = re.compile(r"[^A-Za-z0-9._-]+")
 
 
+def is_cloud_recording(filename: str) -> bool:
+    name = os.path.basename(filename or "")
+    return name.startswith("cloud.") and name.endswith(".csv")
+
+
+def cloud_session_id(filename: str) -> str:
+    name = os.path.basename(filename)
+    return name[len("cloud."):-len(".csv")]
+
+
 def slugify(label: str) -> str:
     return SAFE_LABEL.sub("_", label.strip()).strip("_") or "_unknown"
 
@@ -315,12 +325,22 @@ class Collector:
                     "samples": samples,
                     "size": stat.st_size,
                     "modified": stat.st_mtime,
+                    "source": "local",
                 }
             )
         return out
 
     def dataset_summary(self, version: Optional[str] = None, unversioned: bool = False) -> dict:
         all_recordings = self.list_recordings()
+        local_sessions = {row["session"] for row in all_recordings if row.get("session")}
+        influx_error = None
+        if self.influx.enabled:
+            cloud = self.influx.list_sessions()
+            influx_error = self.influx.last_query_error
+            for row in cloud:
+                if row["session"] in local_sessions:
+                    continue
+                all_recordings.append(row)
         versions = sorted({row["version"] for row in all_recordings if row["version"]})
         has_unversioned = any(not row["version"] for row in all_recordings)
         if unversioned:
@@ -337,7 +357,7 @@ class Collector:
             )
             bucket["recordings"] += 1
             bucket["samples"] += row["samples"]
-            bucket["last_modified"] = max(bucket["last_modified"], row["modified"])
+            bucket["last_modified"] = max(bucket["last_modified"], row["modified"] or 0.0)
         return {
             "recordings": recordings,
             "versions": versions,
@@ -345,9 +365,12 @@ class Collector:
             "classes": sorted(classes.values(), key=lambda c: c["samples"], reverse=True),
             "total_recordings": len(recordings),
             "total_samples": sum(r["samples"] for r in recordings),
+            "influx_error": influx_error,
         }
 
     def preview_recording(self, filename: str, limit: int = 200) -> dict:
+        if is_cloud_recording(filename):
+            return self.influx.preview_session(cloud_session_id(filename), limit)
         safe = os.path.basename(filename)
         if safe != filename or not safe.endswith(".csv"):
             raise ValueError("invalid recording name")
@@ -369,6 +392,17 @@ class Collector:
         return {"file": safe, "columns": header, "rows": rows, "total": total, "limit": limit}
 
     def delete_recording(self, filename: str) -> dict:
+        if is_cloud_recording(filename):
+            session_id = cloud_session_id(filename)
+            influx = self.influx.delete_session(session_id)
+            if not influx.get("ok") and not influx.get("skipped"):
+                raise ValueError(influx.get("error") or "InfluxDB delete failed")
+            return {
+                "deleted": filename,
+                "kind": "session",
+                "session": session_id,
+                "influx": influx,
+            }
         path = self.recording_path(filename)
         with self._lock:
             if self.session and self.session.csv_path:
@@ -411,6 +445,8 @@ class Collector:
         }
 
     def recording_path(self, filename: str) -> str:
+        if is_cloud_recording(filename):
+            raise ValueError("cloud recordings download as generated CSV")
         safe = os.path.basename(filename)
         if safe != filename or not safe.endswith(".csv"):
             raise ValueError("invalid recording name")

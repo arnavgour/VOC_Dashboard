@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .config import Settings
+from .influx import make_influx_client
 
 log = logging.getLogger(__name__)
 
@@ -323,25 +324,15 @@ class SmellClassifier:
     def list_versions(self) -> List[str]:
         if not self.settings.influx_configured:
             return []
-        try:
-            from influxdb_client import InfluxDBClient
-        except ImportError:
-            return []
-
         query = (
-            f'from(bucket: {json.dumps(self.settings.influx_bucket)})\n'
-            f"  |> range(start: -{self.settings.train_lookback})\n"
+            f"from(bucket: {json.dumps(self.settings.influx_bucket)})\n"
+            f"  |> range(start: -{self.settings.data_lookback})\n"
             f'  |> filter(fn: (r) => r._measurement == {json.dumps(self.settings.influx_measurement)} and r._field == "version")\n'
             '  |> keep(columns: ["_value"])\n'
             '  |> distinct(column: "_value")\n'
         )
         try:
-            with InfluxDBClient(
-                url=self.settings.influx_url,
-                token=self.settings.influx_token,
-                org=self.settings.influx_org,
-                timeout=20_000,
-            ) as client:
+            with make_influx_client(self.settings) as client:
                 result = client.query_api().query_data_frame(query)
         except Exception as exc:
             log.warning("influx version query failed: %s", exc)
@@ -357,27 +348,19 @@ class SmellClassifier:
     def _load_influx(self, version: Optional[str] = None):
         if not self.settings.influx_configured:
             return _pandas().DataFrame()
-        try:
-            from influxdb_client import InfluxDBClient
-        except ImportError:
-            return _pandas().DataFrame()
 
         lookback = self.settings.train_lookback
         query = (
             f'from(bucket: "{self.settings.influx_bucket}")\n'
             f"  |> range(start: -{lookback})\n"
             f'  |> filter(fn: (r) => r._measurement == "{self.settings.influx_measurement}")\n'
+            "  |> toFloat()\n"
             f'  |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
         )
         if version:
             query += f"  |> filter(fn: (r) => r.version == {json.dumps(version)})\n"
         try:
-            with InfluxDBClient(
-                url=self.settings.influx_url,
-                token=self.settings.influx_token,
-                org=self.settings.influx_org,
-                timeout=20_000,
-            ) as client:
+            with make_influx_client(self.settings) as client:
                 result = client.query_api().query_data_frame(query)
         except Exception as exc:
             log.warning("influx query for training failed: %s", exc)

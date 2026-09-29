@@ -8,6 +8,14 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+try:
+    import certifi
+
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
+except Exception:
+    certifi = None
+
 
 def _csv_env(name: str, default: str) -> List[str]:
     return [part.strip() for part in os.getenv(name, default).split(",") if part.strip()]
@@ -37,6 +45,7 @@ class Settings:
     batch_size: int = int(os.getenv("BATCH_SIZE", "100"))
     flush_interval_s: float = float(os.getenv("FLUSH_INTERVAL_S", "2.0"))
     train_lookback: str = os.getenv("TRAIN_LOOKBACK", "30d")
+    data_lookback: str = os.getenv("DATA_LOOKBACK", "365d")
 
     host: str = os.getenv("HOST", "127.0.0.1")
     port: int = int(os.getenv("PORT", "8000"))

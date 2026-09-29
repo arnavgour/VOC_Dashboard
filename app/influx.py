@@ -6,6 +6,7 @@ POSTed as line protocol, e.g.
     air_quality,item=coffee,session=20260921-101530 temp=30.21,co2=11267i 1758...
 """
 
+import json
 import logging
 import os
 import queue
@@ -21,6 +22,29 @@ from .config import Settings
 log = logging.getLogger(__name__)
 
 PRECISION_DIVISOR = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
+
+
+def ssl_ca_cert() -> Optional[str]:
+    try:
+        import certifi
+        return certifi.where()
+    except Exception:
+        return None
+
+
+def make_influx_client(settings: Settings, timeout: int = 20_000):
+    from influxdb_client import InfluxDBClient
+
+    kwargs = {
+        "url": settings.influx_url,
+        "token": settings.influx_token,
+        "org": settings.influx_org,
+        "timeout": timeout,
+    }
+    ca = ssl_ca_cert()
+    if ca:
+        kwargs["ssl_ca_cert"] = ca
+    return InfluxDBClient(**kwargs)
 
 
 def escape_predicate_value(value: str) -> str:
@@ -81,11 +105,15 @@ class InfluxWriter:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._session = requests.Session()
+        ca = ssl_ca_cert()
+        if ca:
+            self._session.verify = ca
 
         self.enabled = settings.influx_configured
         self.written = 0
         self.failed = 0
         self.last_error: Optional[str] = None
+        self.last_query_error: Optional[str] = None
         self.last_write_at: Optional[float] = None
 
         self._failed_path = os.path.join(settings.data_dir, "influx_failed.log")
@@ -154,6 +182,115 @@ class InfluxWriter:
         log.error("influx delete failed: %s", self.last_error)
         return {"ok": False, "error": self.last_error, "predicate": predicate}
 
+    def query_data_frame(self, query: str):
+        if not self.enabled:
+            return None
+        try:
+            import warnings
+            from influxdb_client.client.warnings import MissingPivotFunction
+
+            warnings.simplefilter("ignore", MissingPivotFunction)
+            with make_influx_client(self.settings) as client:
+                result = client.query_api().query_data_frame(query)
+        except Exception as exc:
+            self.last_query_error = str(exc)
+            log.warning("influx query failed: %s", exc)
+            return None
+        self.last_query_error = None
+        if isinstance(result, list):
+            import pandas as pd
+
+            if not result:
+                return pd.DataFrame()
+            return pd.concat(result, ignore_index=True)
+        return result
+
+    def list_sessions(self) -> List[dict]:
+        """One row per item+session in the cloud bucket."""
+        if not self.enabled:
+            return []
+        bucket = json.dumps(self.settings.influx_bucket)
+        meas = json.dumps(self.settings.influx_measurement)
+        lookback = self.settings.data_lookback
+        query = (
+            f"from(bucket: {bucket})\n"
+            f"  |> range(start: -{lookback})\n"
+            f"  |> filter(fn: (r) => r._measurement == {meas} and r._field == \"temp\")\n"
+            '  |> group(columns: ["item", "session"])\n'
+            "  |> count()\n"
+        )
+        frame = self.query_data_frame(query)
+        if frame is None or getattr(frame, "empty", True):
+            return []
+        rows = []
+        for _, rec in frame.iterrows():
+            item = str(rec.get("item") or "").strip()
+            session_id = str(rec.get("session") or "").strip()
+            if session_id in ("", "nan", "None"):
+                continue
+            samples = rec.get("_value")
+            try:
+                samples = int(samples)
+            except (TypeError, ValueError):
+                samples = 0
+            rows.append(
+                {
+                    "file": f"cloud.{session_id}.csv",
+                    "source": "cloud",
+                    "item": item or "unlabelled",
+                    "session": session_id,
+                    "version": "",
+                    "samples": samples,
+                    "size": 0,
+                    "modified": None,
+                }
+            )
+        rows.sort(key=lambda r: r["session"], reverse=True)
+        return rows
+
+    def preview_session(self, session_id: str, limit: int = 200) -> dict:
+        session_id = (session_id or "").strip()
+        if not session_id:
+            raise ValueError("session id is required")
+        bucket = json.dumps(self.settings.influx_bucket)
+        meas = json.dumps(self.settings.influx_measurement)
+        sid = json.dumps(session_id)
+        lookback = self.settings.data_lookback
+        query = (
+            f"from(bucket: {bucket})\n"
+            f"  |> range(start: -{lookback})\n"
+            f"  |> filter(fn: (r) => r._measurement == {meas} and r.session == {sid})\n"
+            "  |> toFloat()\n"
+            '  |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
+            '  |> sort(columns: ["_time"])\n'
+            f"  |> limit(n: {int(limit)})\n"
+        )
+        frame = self.query_data_frame(query)
+        if frame is None:
+            raise FileNotFoundError(session_id)
+        skip = {"result", "table", "_start", "_stop"}
+        columns = [c for c in frame.columns if c not in skip]
+        rows = []
+        for _, rec in frame.iterrows():
+            row = []
+            for col in columns:
+                value = rec[col]
+                if hasattr(value, "isoformat"):
+                    row.append(value.isoformat())
+                elif value is None or (isinstance(value, float) and value != value):
+                    row.append("")
+                else:
+                    row.append(value)
+            rows.append(row)
+        return {
+            "file": f"cloud.{session_id}.csv",
+            "source": "cloud",
+            "columns": columns,
+            "rows": rows,
+            "total": len(rows),
+            "limit": limit,
+        }
+
     @staticmethod
     def _delete_window() -> tuple:
         now = datetime.now(timezone.utc)
@@ -171,6 +308,7 @@ class InfluxWriter:
             "written": self.written,
             "failed": self.failed,
             "last_error": self.last_error,
+            "last_query_error": self.last_query_error,
             "last_write_at": self.last_write_at,
             "url": self.settings.write_url if self.enabled else None,
         }
