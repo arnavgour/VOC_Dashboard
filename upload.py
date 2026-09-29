@@ -14,9 +14,8 @@ import sys
 from datetime import datetime
 
 from dotenv import load_dotenv
-from psycopg2.extras import execute_values
 
-from app.db import connect_database
+from app.db import connect_database, execute, insert_rows
 from app.readings import CREATE_SQL, INSERT_SQL, TABLE
 
 # source column -> (db column, python converter)
@@ -107,11 +106,9 @@ def main():
 
     connection = connect_database(database_url)
     try:
-        with connection:
-            with connection.cursor() as cur:
-                cur.execute(CREATE_SQL)
-                execute_values(cur, INSERT_SQL, records, page_size=500)
-                print(f"Inserted {cur.rowcount} new rows into {TABLE} (duplicates ignored)")
+        execute(connection, CREATE_SQL)
+        inserted = insert_rows(connection, INSERT_SQL, records)
+        print(f"Inserted {inserted} new rows into {TABLE} (duplicates ignored)")
     finally:
         connection.close()
 

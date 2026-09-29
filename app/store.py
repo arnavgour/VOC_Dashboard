@@ -13,6 +13,7 @@ from typing import Dict, Iterable, List, Optional, Union
 from urllib.parse import urlparse, urlunparse
 
 from .config import Settings
+from .db import execute, fetch_dicts, insert_rows
 from .readings import CREATE_SQL, INDEX_SQL, INSERT_SQL, SENSOR_COLUMNS, TABLE, sample_to_row
 
 log = logging.getLogger(__name__)
@@ -155,9 +156,7 @@ class CloudStore:
         try:
             conn = self._connect()
             self._ensure_schema(conn)
-            with conn.cursor() as cur:
-                cur.execute(sql, params)
-                deleted = cur.rowcount
+            deleted = execute(conn, sql, params)
             self.last_error = None
             log.info("supabase delete ok (%s, %s rows)", label, deleted)
             return {"ok": True, "deleted": deleted, "predicate": label}
@@ -368,24 +367,19 @@ class CloudStore:
             if owned:
                 conn = self._connect()
             try:
-                with conn.cursor() as cur:
-                    cur.execute(CREATE_SQL)
-                    for statement in INDEX_SQL:
-                        cur.execute(statement)
+                execute(conn, CREATE_SQL)
+                for statement in INDEX_SQL:
+                    execute(conn, statement)
                 self._schema_ready = True
             finally:
                 if owned:
                     conn.close()
 
     def _fetch(self, sql: str, params: tuple) -> List[dict]:
-        from psycopg2.extras import RealDictCursor
-
         conn = self._connect()
         try:
             self._ensure_schema(conn)
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(sql, params)
-                return [dict(row) for row in cur.fetchall()]
+            return fetch_dicts(conn, sql, params)
         finally:
             conn.close()
 
@@ -408,8 +402,6 @@ class CloudStore:
             self._post(batch)
 
     def _post(self, batch: List[dict]) -> None:
-        from psycopg2.extras import execute_values
-
         rows = []
         for point in batch:
             try:
@@ -431,9 +423,7 @@ class CloudStore:
             try:
                 conn = self._connect()
                 self._ensure_schema(conn)
-                with conn.cursor() as cur:
-                    execute_values(cur, INSERT_SQL, rows, page_size=500)
-                    inserted = cur.rowcount
+                inserted = insert_rows(conn, INSERT_SQL, rows)
                 self.written += max(inserted, 0)
                 self.last_write_at = time.time()
                 self.last_error = None

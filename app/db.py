@@ -1,10 +1,19 @@
-"""Supabase Postgres connection (psycopg2 + DATABASE_URL)."""
+"""Supabase Postgres connection (psycopg2 or pure-Python pg8000 + DATABASE_URL).
+
+Windows Application Control often blocks psycopg2's compiled _psycopg.pyd
+("DLL load failed ... An Application Control policy has blocked this file").
+pg8000 has no compiled parts, so it is used automatically when psycopg2
+cannot load. Force one with DATABASE_DRIVER=psycopg2 | pg8000.
+"""
 
 from __future__ import annotations
 
 import logging
 import os
 import socket
+import ssl
+from contextlib import closing
+from typing import Iterable, List, Sequence
 from urllib.parse import unquote, urlparse
 
 from dotenv import load_dotenv
@@ -46,14 +55,47 @@ def _project_ref(host: str) -> str:
     return ""
 
 
+_driver_name: str | None = None
+_driver_error: str | None = None
+
+
+def _load_psycopg2():
+    import psycopg2
+
+    return psycopg2
+
+
+def driver_name() -> str:
+    """'psycopg2' or 'pg8000' — picked once per process."""
+    global _driver_name, _driver_error
+    if _driver_name:
+        return _driver_name
+    wanted = os.getenv("DATABASE_DRIVER", "auto").strip().lower()
+    if wanted in ("", "auto", "psycopg2"):
+        try:
+            _load_psycopg2()
+            _driver_name = "psycopg2"
+            return _driver_name
+        except (ImportError, OSError) as exc:
+            _driver_error = str(exc)
+            if wanted == "psycopg2":
+                raise
+            log.warning("psycopg2 unavailable (%s) — using pure-Python pg8000", exc)
+    try:
+        import pg8000.dbapi  # noqa: F401
+    except ImportError as exc:
+        hint = f" (psycopg2 failed: {_driver_error})" if _driver_error else ""
+        raise ImportError(f"no Postgres driver: pip install pg8000{hint}") from exc
+    _driver_name = "pg8000"
+    return _driver_name
+
+
 def connect_database(database_url: str | None = None):
-    """Connect the way Supabase documents: psycopg2 + DATABASE_URL.
+    """Connect the way Supabase documents: DATABASE_URL.
 
     Direct db.*.supabase.co hosts are IPv6-only. This machine cannot route
     IPv6, so we fall back to the IPv4 session pooler when needed.
     """
-    import psycopg2
-
     url = (database_url or os.getenv("DATABASE_URL") or "").strip()
     if not url:
         raise ValueError("DATABASE_URL is not set")
@@ -72,23 +114,78 @@ def connect_database(database_url: str | None = None):
             user = f"{user}.{project}"
         log.info("using IPv4 session pooler %s:%s (direct db host has no IPv4)", host, port)
 
-    kwargs = {
-        "host": host,
-        "port": port,
-        "dbname": dbname,
-        "user": user,
-        "password": password,
-        "sslmode": "require",
-        "connect_timeout": 15,
-    }
     try:
-        kwargs["hostaddr"] = _ipv4_hostaddr(host, port)
+        hostaddr = _ipv4_hostaddr(host, port)
     except OSError as exc:
         log.warning("IPv4 lookup failed (%s)", exc)
-    return _open(psycopg2, kwargs)
+        hostaddr = None
 
-
-def _open(psycopg2, kwargs):
-    conn = psycopg2.connect(**kwargs)
+    if driver_name() == "pg8000":
+        conn = _open_pg8000(host, hostaddr, port, dbname, user, password)
+    else:
+        kwargs = {
+            "host": host,
+            "port": port,
+            "dbname": dbname,
+            "user": user,
+            "password": password,
+            "sslmode": "require",
+            "connect_timeout": 15,
+        }
+        if hostaddr:
+            kwargs["hostaddr"] = hostaddr
+        conn = _load_psycopg2().connect(**kwargs)
     conn.autocommit = True
     return conn
+
+
+def _open_pg8000(host, hostaddr, port, dbname, user, password):
+    import pg8000.dbapi
+
+    # Same as libpq sslmode=require: encrypted, certificate not verified.
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return pg8000.dbapi.connect(
+        host=hostaddr or host,
+        port=port,
+        database=dbname,
+        user=user,
+        password=password,
+        ssl_context=context,
+        timeout=15,
+    )
+
+
+# -- driver-neutral helpers (both drivers use %s placeholders) --------------
+def fetch_dicts(conn, sql: str, params: Sequence = ()) -> List[dict]:
+    with closing(conn.cursor()) as cur:
+        cur.execute(sql, tuple(params))
+        if cur.description is None:
+            return []
+        names = [col[0] for col in cur.description]
+        return [dict(zip(names, row)) for row in cur.fetchall()]
+
+
+def execute(conn, sql: str, params: Sequence = ()) -> int:
+    with closing(conn.cursor()) as cur:
+        cur.execute(sql, tuple(params))
+        return cur.rowcount
+
+
+def insert_rows(conn, sql: str, rows: Iterable[Sequence], page_size: int = 500) -> int:
+    """Multi-row INSERT. `sql` contains a single 'VALUES %s' placeholder."""
+    rows = [tuple(r) for r in rows]
+    if not rows:
+        return 0
+    head, tail = sql.split("VALUES %s", 1)
+    width = len(rows[0])
+    group = "(" + ", ".join(["%s"] * width) + ")"
+    inserted = 0
+    with closing(conn.cursor()) as cur:
+        for start in range(0, len(rows), page_size):
+            page = rows[start:start + page_size]
+            statement = f"{head}VALUES {', '.join([group] * len(page))}{tail}"
+            cur.execute(statement, tuple(v for row in page for v in row))
+            inserted += max(cur.rowcount, 0)
+    return inserted
