@@ -1,9 +1,4 @@
-"""Postgres (Supabase) cloud store for labelled VOC samples.
-
-Keeps the same dashboard behaviour Influx used to provide: batched writes after
-Save, session/item listing, previews, deletes, and training pulls. Measurement
-names still isolate datasets the way Influx measurements did.
-"""
+"""Postgres (Supabase) cloud store using the voc_readings table from upload.py."""
 
 from __future__ import annotations
 
@@ -18,37 +13,9 @@ from typing import Dict, Iterable, List, Optional, Union
 from urllib.parse import urlparse, urlunparse
 
 from .config import Settings
+from .readings import CREATE_SQL, INDEX_SQL, INSERT_SQL, SENSOR_COLUMNS, TABLE, sample_to_row
 
 log = logging.getLogger(__name__)
-
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS voc_samples (
-  measurement text NOT NULL,
-  timestamp_ns bigint NOT NULL,
-  ts timestamptz NOT NULL,
-  item text NOT NULL,
-  session text NOT NULL,
-  version text NOT NULL DEFAULT '',
-  fields jsonb NOT NULL DEFAULT '{}'::jsonb,
-  PRIMARY KEY (measurement, session, timestamp_ns)
-);
-CREATE INDEX IF NOT EXISTS voc_samples_item_idx
-  ON voc_samples (measurement, lower(item));
-CREATE INDEX IF NOT EXISTS voc_samples_session_idx
-  ON voc_samples (measurement, session);
-CREATE INDEX IF NOT EXISTS voc_samples_ts_idx
-  ON voc_samples (measurement, ts DESC);
-"""
-
-INSERT_SQL = """
-INSERT INTO voc_samples (measurement, timestamp_ns, ts, item, session, version, fields)
-VALUES (%s, %s, %s, %s, %s, %s, %s)
-ON CONFLICT (measurement, session, timestamp_ns) DO UPDATE SET
-  item = EXCLUDED.item,
-  version = EXCLUDED.version,
-  fields = EXCLUDED.fields,
-  ts = EXCLUDED.ts
-"""
 
 
 def _clean_tag(value) -> str:
@@ -106,10 +73,6 @@ def redacted_url(url: str) -> Optional[str]:
     return urlunparse((parsed.scheme, host, parsed.path, "", parsed.query, ""))
 
 
-def ns_to_datetime(timestamp_ns: int) -> datetime:
-    return datetime.fromtimestamp(int(timestamp_ns) / 1e9, tz=timezone.utc)
-
-
 def build_point(
     measurement: str,
     item: str,
@@ -119,29 +82,13 @@ def build_point(
     int_fields: Iterable[str],
     timestamp_ns: int,
 ) -> dict:
-    ints = set(int_fields)
-    fields = {}
-    for name, value in (sample or {}).items():
-        if value is None or name == "version":
-            continue
-        if isinstance(value, str):
-            continue
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            continue
-        if number != number:
-            continue
-        fields[name] = int(round(number)) if name in ints else number
-    if not fields:
-        raise ValueError("sample has no numeric fields")
     return {
         "measurement": measurement,
         "timestamp_ns": int(timestamp_ns),
         "item": item,
         "session": session,
         "version": (version or "").strip(),
-        "fields": fields,
+        "sample": dict(sample or {}),
     }
 
 
@@ -203,15 +150,14 @@ class CloudStore:
     def _delete(self, where: str, params: tuple, label: str) -> dict:
         if not self.enabled:
             return {"ok": False, "skipped": True, "reason": "database not configured"}
-        sql = (
-            f"DELETE FROM voc_samples WHERE measurement = %s AND {where}"
-        )
+        sql = f"DELETE FROM {TABLE} WHERE {where}"
+        conn = None
         try:
-            with self._connect() as conn:
-                self._ensure_schema(conn)
-                with conn.cursor() as cur:
-                    cur.execute(sql, (self.settings.measurement, *params))
-                    deleted = cur.rowcount
+            conn = self._connect()
+            self._ensure_schema(conn)
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                deleted = cur.rowcount
             self.last_error = None
             log.info("supabase delete ok (%s, %s rows)", label, deleted)
             return {"ok": True, "deleted": deleted, "predicate": label}
@@ -219,19 +165,22 @@ class CloudStore:
             self.last_error = f"delete {type(exc).__name__}: {exc}"
             log.error("supabase delete failed: %s", self.last_error)
             return {"ok": False, "error": self.last_error, "predicate": label}
+        finally:
+            if conn is not None:
+                conn.close()
 
     def session_versions(self, lookback: Optional[str] = None) -> Dict[str, str]:
         if not self.enabled:
             return {}
         start = lookback_start(lookback or self.settings.data_lookback)
-        sql = """
+        sql = f"""
             SELECT session, MAX(version) AS version
-            FROM voc_samples
-            WHERE measurement = %s AND ts >= %s AND version <> ''
+            FROM {TABLE}
+            WHERE recorded_at >= %s AND COALESCE(version, '') <> ''
             GROUP BY session
         """
         try:
-            rows = self._fetch(sql, (self.settings.measurement, start))
+            rows = self._fetch(sql, (start,))
             self.last_query_error = None
         except Exception as exc:
             self.last_query_error = str(exc)
@@ -243,14 +192,14 @@ class CloudStore:
         if not self.enabled:
             return []
         start = lookback_start(self.settings.data_lookback)
-        sql = """
+        sql = f"""
             SELECT DISTINCT version
-            FROM voc_samples
-            WHERE measurement = %s AND ts >= %s AND version <> ''
+            FROM {TABLE}
+            WHERE recorded_at >= %s AND COALESCE(version, '') <> ''
             ORDER BY version
         """
         try:
-            rows = self._fetch(sql, (self.settings.measurement, start))
+            rows = self._fetch(sql, (start,))
             self.last_query_error = None
         except Exception as exc:
             self.last_query_error = str(exc)
@@ -262,18 +211,18 @@ class CloudStore:
         if not self.enabled:
             return []
         start = lookback_start(self.settings.data_lookback)
-        sql = """
+        sql = f"""
             SELECT item, session,
                    COUNT(*)::int AS samples,
                    COALESCE(MAX(NULLIF(version, '')), '') AS version,
-                   EXTRACT(EPOCH FROM MAX(ts)) AS modified
-            FROM voc_samples
-            WHERE measurement = %s AND ts >= %s
+                   EXTRACT(EPOCH FROM MAX(recorded_at)) AS modified
+            FROM {TABLE}
+            WHERE recorded_at >= %s
             GROUP BY item, session
-            ORDER BY MAX(ts) DESC
+            ORDER BY MAX(recorded_at) DESC
         """
         try:
-            records = self._fetch(sql, (self.settings.measurement, start))
+            records = self._fetch(sql, (start,))
             self.last_query_error = None
         except Exception as exc:
             self.last_query_error = str(exc)
@@ -327,16 +276,18 @@ class CloudStore:
         if not self.enabled:
             return pd.DataFrame()
         start = lookback_start(self.settings.train_lookback)
-        sql = """
-            SELECT ts, item, session, version, fields
-            FROM voc_samples
-            WHERE measurement = %s AND ts >= %s
+        sensors = ", ".join(SENSOR_COLUMNS)
+        sql = f"""
+            SELECT recorded_at AS _time, item, session, COALESCE(version, '') AS version,
+                   {sensors}
+            FROM {TABLE}
+            WHERE recorded_at >= %s
         """
-        params: list = [self.settings.measurement, start]
+        params: list = [start]
         if version:
             sql += " AND version = %s"
             params.append(version)
-        sql += " ORDER BY ts"
+        sql += " ORDER BY recorded_at"
         try:
             records = self._fetch(sql, tuple(params))
             self.last_query_error = None
@@ -346,24 +297,7 @@ class CloudStore:
             return pd.DataFrame()
         if not records:
             return pd.DataFrame()
-        rows = []
-        for rec in records:
-            fields = rec.get("fields") or {}
-            if isinstance(fields, str):
-                try:
-                    fields = json.loads(fields)
-                except json.JSONDecodeError:
-                    fields = {}
-            row = {
-                "_time": rec.get("ts"),
-                "item": rec.get("item"),
-                "session": rec.get("session"),
-                "version": rec.get("version") or "",
-            }
-            if isinstance(fields, dict):
-                row.update(fields)
-            rows.append(row)
-        return pd.DataFrame(rows)
+        return pd.DataFrame(records)
 
     def status(self) -> dict:
         return {
@@ -377,48 +311,39 @@ class CloudStore:
             "last_write_at": self.last_write_at,
             "url": redacted_url(self.settings.database_url) if self.enabled else None,
             "measurement": self.settings.measurement,
+            "table": TABLE,
         }
 
     def _preview(self, where: str, params: tuple, limit: int) -> dict:
         if not self.enabled:
             raise RuntimeError("database not configured")
         start = lookback_start(self.settings.data_lookback)
+        sensors = ", ".join(SENSOR_COLUMNS)
         sql = f"""
-            SELECT ts, timestamp_ns, item, session, version, fields
-            FROM voc_samples
-            WHERE measurement = %s AND ts >= %s AND {where}
-            ORDER BY ts
+            SELECT recorded_at, device_ms, item, session, version, {sensors}
+            FROM {TABLE}
+            WHERE recorded_at >= %s AND {where}
+            ORDER BY recorded_at
             LIMIT %s
         """
         try:
-            records = self._fetch(sql, (self.settings.measurement, start, *params, int(limit)))
+            records = self._fetch(sql, (start, *params, int(limit)))
             self.last_query_error = None
         except Exception as exc:
             self.last_query_error = str(exc)
             raise RuntimeError(self.last_query_error) from exc
-        field_names = list(self.settings.field_names)
-        extra = []
-        for rec in records:
-            fields = rec.get("fields") or {}
-            if isinstance(fields, dict):
-                for key in fields:
-                    if key not in field_names and key not in extra and key != "version":
-                        extra.append(key)
-        columns = ["_time", "_measurement", "item", "session", "version"] + field_names + extra
+        field_names = list(self.settings.field_names) or list(SENSOR_COLUMNS)
+        columns = ["_time", "item", "session", "version"] + field_names
         rows = []
         for rec in records:
-            fields = rec.get("fields") or {}
-            if not isinstance(fields, dict):
-                fields = {}
             mapped = {
-                "_time": _json_cell(rec.get("ts")),
-                "_measurement": self.settings.measurement,
+                "_time": _json_cell(rec.get("recorded_at")),
                 "item": rec.get("item") or "",
                 "session": rec.get("session") or "",
                 "version": rec.get("version") or "",
             }
-            for name in field_names + extra:
-                mapped[name] = _json_cell(fields.get(name, ""))
+            for name in field_names:
+                mapped[name] = _json_cell(rec.get(name, ""))
             rows.append([mapped[col] for col in columns])
         return {
             "source": "cloud",
@@ -444,10 +369,9 @@ class CloudStore:
                 conn = self._connect()
             try:
                 with conn.cursor() as cur:
-                    for statement in SCHEMA_SQL.split(";"):
-                        stmt = statement.strip()
-                        if stmt:
-                            cur.execute(stmt)
+                    cur.execute(CREATE_SQL)
+                    for statement in INDEX_SQL:
+                        cur.execute(statement)
                 self._schema_ready = True
             finally:
                 if owned:
@@ -484,20 +408,18 @@ class CloudStore:
             self._post(batch)
 
     def _post(self, batch: List[dict]) -> None:
-        from psycopg2.extras import Json
+        from psycopg2.extras import execute_values
 
         rows = []
         for point in batch:
             try:
                 rows.append(
-                    (
-                        point["measurement"],
-                        int(point["timestamp_ns"]),
-                        ns_to_datetime(point["timestamp_ns"]),
+                    sample_to_row(
                         point["item"],
                         point["session"],
                         point.get("version") or "",
-                        Json(point.get("fields") or {}),
+                        point.get("sample") or point.get("fields") or {},
+                        point["timestamp_ns"],
                     )
                 )
             except Exception as exc:
@@ -510,8 +432,9 @@ class CloudStore:
                 conn = self._connect()
                 self._ensure_schema(conn)
                 with conn.cursor() as cur:
-                    cur.executemany(INSERT_SQL, rows)
-                self.written += len(rows)
+                    execute_values(cur, INSERT_SQL, rows, page_size=500)
+                    inserted = cur.rowcount
+                self.written += max(inserted, 0)
                 self.last_write_at = time.time()
                 self.last_error = None
                 return
