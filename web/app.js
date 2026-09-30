@@ -276,11 +276,19 @@ function renderPrediction(pred) {
   });
 }
 
+const MODEL_NAMES = { auto: "Automatic", random_forest: "Random forest", lda: "LDA" };
+
 function renderModel(model) {
   const pill = document.getElementById("pill-model");
   const empty = document.getElementById("pred-empty");
   const live = document.getElementById("pred-live");
   const meta = document.getElementById("model-meta");
+  const trainBtn = document.getElementById("btn-train");
+  trainBtn.disabled = Boolean(model.training);
+  trainBtn.textContent = model.training ? "Training…" : "Retrain";
+
+  const modelSelect = document.getElementById("model-type");
+  if (!modelSelect.dataset.touched && model.model_type) modelSelect.value = model.model_type;
 
   if (model.training) {
     pill.textContent = "Train";
@@ -292,7 +300,7 @@ function renderModel(model) {
       : "Ready";
     pill.textContent = acc;
     pill.className = "stat good";
-    pill.title = model.backend === "nearest_centroid" ? "Simple classifier" : "Random forest ready";
+    pill.title = `${MODEL_NAMES[model.backend] || model.backend} ready`;
   } else {
     pill.textContent = "Model";
     pill.className = "stat bad";
@@ -310,7 +318,7 @@ function renderModel(model) {
     empty.classList.add("hidden");
     live.classList.remove("hidden");
     document.getElementById("pred-item").textContent = "Listening…";
-    document.getElementById("pred-conf").textContent = "Model is ready — waiting for the next sample";
+    document.getElementById("pred-conf").textContent = model.live_note || "Model is ready — waiting for the next sample";
   }
 
   const m = model.metrics || {};
@@ -340,7 +348,11 @@ function renderModel(model) {
   const evalTitle = split.strategy === "session_holdout"
     ? "Whole recording sessions were held out and predicted"
     : "Contiguous chunks of each session were held out (with a gap) and predicted";
+  const comparison = Object.entries(m.comparison || {})
+    .map(([name, c]) => `${MODEL_NAMES[name] || name}: ${pct(c.accuracy)}`)
+    .join(" · ");
   meta.innerHTML = `
+    <div title="${esc(comparison || "")}"><dt>Model</dt><dd>${esc(MODEL_NAMES[m.backend || model.backend] || model.backend || "—")}</dd></div>
     <div><dt>Samples</dt><dd>${m.samples ?? 0}</dd></div>
     <div><dt>Classes</dt><dd>${classes}</dd></div>
     <div><dt>Accuracy</dt><dd>${pct(m.accuracy)}</dd></div>
@@ -723,18 +735,23 @@ document.getElementById("btn-train").addEventListener("click", async () => {
       body: JSON.stringify({
         version: document.getElementById("train-version").value || null,
         human_dataset: humanBox.checked,
+        model_type: document.getElementById("model-type").value || null,
       }),
     });
     const status = await resp.json();
     if (!resp.ok) throw new Error(status.detail || `HTTP ${resp.status}`);
-    renderModel(status);
+    renderModel(status);  // training runs in the background; the result arrives over the WebSocket
   } catch (err) {
-    alert(`Retrain failed: ${err.message || err}`);
-  } finally {
     btn.disabled = false;
     btn.textContent = "Retrain";
+    alert(`Retrain failed: ${err.message || err}`);
+  } finally {
     refreshVersions();
   }
+});
+
+document.getElementById("model-type").addEventListener("change", (ev) => {
+  ev.target.dataset.touched = "1";
 });
 
 document.getElementById("human-dataset").addEventListener("change", (ev) => {

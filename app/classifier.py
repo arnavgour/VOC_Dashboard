@@ -26,8 +26,26 @@ What this version does differently from the first one
 5. Scaler statistics are fit on training folds only; class imbalance is handled
    with balanced class weights; chronological ordering is parsed as real
    timestamps instead of being compared as strings.
-6. The no-sklearn fallback is a diagonal-Gaussian centroid model with real
-   probabilities, and it is evaluated with the same protocol as the forest.
+6. The no-sklearn fallback is a shrinkage LDA written in pure Python (real
+   probabilities), evaluated with the same protocol as the forest.
+7. Baseline-relative features (the fix for "arnav is detected as mudrika/aainaa").
+   The sensor's resting values (voc1, eth, no2, voc2 ...) differ from one
+   recording session to the next because the sensor warms up and drifts, and
+   they are far larger than the breath-induced changes. A model trained on the
+   absolute values learns "which sensor state was this?" rather than "whose
+   breath is this?", so a new recording of the same person looks like somebody
+   else. The model now trains on CHANGE FROM THE RESTING BASELINE of each
+   session, and live prediction subtracts the most recent resting baseline the
+   same way.
+8. Live predictions are averaged over the last few samples of a breath, because
+   the first samples of every blow look alike for every person.
+9. The algorithm is selectable: "random_forest", "lda" (shrinkage linear
+   discriminant, pure Python, works even when Windows blocks sklearn) or "auto"
+   (random forest when sklearn loads, LDA otherwise).
+     SmellClassifier(settings).train(model_type="lda")
+     SmellClassifier(settings).train_async(model_type="random_forest")
+   The default can also come from settings.model_type or the VOC_MODEL_TYPE
+   environment variable. The choice is remembered and saved with the model.
 """
 
 import logging
@@ -35,7 +53,7 @@ import math
 import os
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import Settings
@@ -44,7 +62,7 @@ from .store import CloudStore
 
 log = logging.getLogger(__name__)
 
-MODEL_FORMAT = 2  # bump when the pickle layout / features change -> old pickles retrain
+MODEL_FORMAT = 3  # bump when the pickle layout / features change -> old pickles retrain
 
 def _pandas():
     import pandas as pd
@@ -60,7 +78,7 @@ def _try_sklearn():
         from sklearn.ensemble import RandomForestClassifier
         return RandomForestClassifier
     except Exception as exc:
-        log.warning("sklearn unavailable (%s) — using Gaussian-centroid fallback", exc)
+        log.warning("sklearn unavailable (%s) — using LDA instead", exc)
         return None
 
 # ---------------------------------------------------------------------------
@@ -82,6 +100,12 @@ GAS_CHANNELS = ("co", "co2", "eth", "no2", "voc1", "voc2")
 # log-ratios between channels: mixture "shape", less sensitive to blow strength
 RATIO_PAIRS = (("voc1", "co2"), ("co", "no2"), ("eth", "voc2"), ("no2", "co2"))
 
+# --- baseline handling -------------------------------------------------------
+# A row is "quiet" (sensor at rest, nobody blowing) when eCO2 is at its floor.
+QUIET_CO2 = 450.0
+BASELINE_ROWS = 3          # resting baseline = median of the first/last few quiet rows
+SMOOTH_WINDOW = 5          # live: average probabilities over this many samples of a breath
+
 RF_PARAMS = dict(
     n_estimators=300,
     min_samples_leaf=2,
@@ -89,6 +113,34 @@ RF_PARAMS = dict(
     random_state=42,
     n_jobs=1,  # n_jobs>1 spawns processes; slow / blocked on locked-down Windows
 )
+
+# --- selectable algorithms ---------------------------------------------------
+MODEL_AUTO = "auto"
+MODEL_RF = "random_forest"
+MODEL_LDA = "lda"
+MODEL_CHOICES = (MODEL_AUTO, MODEL_RF, MODEL_LDA)
+MODEL_LABELS = {
+    MODEL_AUTO: "Automatic (random forest if available, otherwise LDA)",
+    MODEL_RF: "Random forest",
+    MODEL_LDA: "Linear discriminant analysis (LDA)",
+}
+_MODEL_ALIASES = {
+    "": MODEL_AUTO, "auto": MODEL_AUTO, "automatic": MODEL_AUTO, "default": MODEL_AUTO,
+    "rf": MODEL_RF, "forest": MODEL_RF, "randomforest": MODEL_RF, "random_forest": MODEL_RF,
+    "random-forest": MODEL_RF, "random forest": MODEL_RF,
+    "lda": MODEL_LDA, "linear_discriminant": MODEL_LDA, "linear discriminant": MODEL_LDA,
+    "linear-discriminant": MODEL_LDA, "discriminant": MODEL_LDA,
+}
+
+def normalize_model_type(value: Any) -> Optional[str]:
+    """Map a user-supplied name to 'auto' | 'random_forest' | 'lda'; None if unknown."""
+    if value is None:
+        return MODEL_AUTO
+    return _MODEL_ALIASES.get(str(value).strip().lower())
+
+def available_models() -> List[dict]:
+    """Choices for a model picker in the UI."""
+    return [{"id": key, "label": MODEL_LABELS[key]} for key in MODEL_CHOICES]
 
 PREP_DROP = -1
 PREP_NONE = 0
@@ -137,86 +189,177 @@ def _num(value) -> Optional[float]:
         return None
     return number
 
-def engineer_sample(sample: Dict[str, Any]) -> Dict[str, float]:
-    """Return the raw sample plus log_<channel> and ratio_<a>_<b> features."""
+def _slog(value: float) -> float:
+    """Signed log: keeps the sign of a change, compresses its size."""
+    return math.copysign(math.log1p(abs(value)), value)
+
+def engineer_sample(sample: Dict[str, Any], baseline: Optional[Dict[str, Any]] = None) -> Dict[str, float]:
+    """Return the raw sample plus baseline-relative features.
+
+    d_<channel>      signed-log change of the channel from its resting baseline
+    r_<channel>_co2  d_<channel> - d_co2: the *direction* of the change relative
+                     to the CO2 rise, i.e. the gas mixture, which depends less
+                     on how hard the person blew.
+    Without a baseline no d_/r_ features are produced (the scaler then rejects
+    the sample instead of guessing).
+    """
     out: Dict[str, Any] = dict(sample)
-    logs: Dict[str, float] = {}
+    if not baseline:
+        return out
+    changes: Dict[str, float] = {}
     for name in GAS_CHANNELS:
         value = _num(sample.get(name))
-        if value is not None:
-            logs[name] = math.log1p(max(value, 0.0))
-            out["log_" + name] = logs[name]
-    for a, b in RATIO_PAIRS:
-        if a in logs and b in logs:
-            out[f"ratio_{a}_{b}"] = logs[a] - logs[b]
+        rest = _num(baseline.get(name))
+        if value is None or rest is None:
+            continue
+        changes[name] = _slog(value - rest)
+        out["d_" + name] = changes[name]
+    if "co2" in changes:
+        for name, change in changes.items():
+            if name != "co2":
+                out[f"r_{name}_co2"] = change - changes["co2"]
     return out
 
 def model_feature_names(base: List[str]) -> List[str]:
     """Names of the engineered features the model trains on for these raw columns."""
-    present = set(base)
     names: List[str] = []
-    for column in base:
-        if column in GAS_CHANNELS:
-            names.append("log_" + column)
-        elif column in ENV_FIELDS:
-            if INCLUDE_ENVIRONMENT:
-                names.append(column)
-        else:
-            names.append(column)
-    for a, b in RATIO_PAIRS:
-        if a in present and b in present:
-            names.append(f"ratio_{a}_{b}")
+    gas = [c for c in base if c in GAS_CHANNELS]
+    for column in gas:
+        names.append("d_" + column)
+    if "co2" in gas:
+        names.extend(f"r_{c}_co2" for c in gas if c != "co2")
+    if INCLUDE_ENVIRONMENT:
+        names.extend(c for c in base if c in ENV_FIELDS)
+    names.extend(c for c in base if c not in GAS_CHANNELS and c not in ENV_FIELDS)
     return names
+
+def _median_of(values: List[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+def add_session_baselines(raw) -> tuple:
+    """Add base_<channel> columns: each session's resting values.
+
+    The baseline is the median of the session's first BASELINE_ROWS quiet rows
+    (eCO2 <= QUIET_CO2). `raw` must already be in chronological order. Returns
+    (frame, sessions whose first rows were not quiet, so their baseline is a guess).
+    """
+    pd = _pandas()
+    if raw is None or raw.empty:
+        return raw, []
+    frame = raw.copy()
+    key_col = "session" if "session" in frame.columns else "item"
+    keys = frame[key_col].astype(str)
+    channels = [c for c in GAS_CHANNELS if c in frame.columns]
+    for name in channels:
+        frame[name] = pd.to_numeric(frame[name], errors="coerce")
+    unsure: List[str] = []
+    baselines: Dict[str, Dict[str, float]] = {}
+    for key, group in frame.groupby(keys, sort=False):
+        quiet = group[group["co2"] <= QUIET_CO2] if "co2" in group.columns else group.iloc[0:0]
+        rows = quiet.iloc[:BASELINE_ROWS]
+        if rows.empty:
+            rows = group.iloc[:BASELINE_ROWS]
+            unsure.append(str(key))
+        baselines[str(key)] = {
+            name: float(rows[name].dropna().median()) if rows[name].notna().any() else float("nan")
+            for name in channels
+        }
+    for name in channels:
+        frame["base_" + name] = keys.map(lambda k, n=name: baselines[k][n])
+    return frame, unsure
 
 # ---------------------------------------------------------------------------
 # fallback classifier (pure Python, no compiled tree DLLs)
 # ---------------------------------------------------------------------------
-class NearestCentroid:
-    """Diagonal-Gaussian class model that does not load sklearn's tree DLLs.
+class PureLDA:
+    """Shrinkage linear discriminant analysis in pure Python (no sklearn, no DLLs).
 
-    Windows Application Control often blocks sklearn/tree/_criterion*.pyd.
-    Per-class means and variances in pure Python still let live prediction work
-    and give proper probabilities (softmax of the class log-likelihoods).
-    Name kept for pickle compatibility.
+    Windows Application Control often blocks sklearn/tree/_criterion*.pyd, so
+    this is the model that actually runs on such machines. All classes share one
+    covariance matrix (shrunk toward a diagonal so it stays invertible with few
+    rows), which handles the strong correlation between the gas channels far
+    better than per-class centroids. Class priors are uniform, so a label with
+    fewer recordings is not disadvantaged. Probabilities are a softmax of the
+    linear scores.
     """
 
-    VAR_FLOOR = 0.05  # features arrive standardized; stops zero-variance classes
+    SHRINKAGE = 0.2
 
-    def __init__(self):
+    def __init__(self, shrinkage: Optional[float] = None):
+        self.shrinkage = self.SHRINKAGE if shrinkage is None else shrinkage
         self.classes_: List[str] = []
-        self.centroids_: List[List[float]] = []
-        self.variances_: List[List[float]] = []
+        self.means_: List[List[float]] = []
+        self.coef_: List[List[float]] = []
+        self.intercept_: List[float] = []
+
+    @staticmethod
+    def _invert(matrix: List[List[float]]) -> List[List[float]]:
+        size = len(matrix)
+        work = [list(row) + [1.0 if i == j else 0.0 for j in range(size)] for i, row in enumerate(matrix)]
+        for col in range(size):
+            pivot = max(range(col, size), key=lambda r: abs(work[r][col]))
+            if abs(work[pivot][col]) < 1e-12:
+                work[pivot][col] = 1e-12
+            work[col], work[pivot] = work[pivot], work[col]
+            scale = work[col][col]
+            work[col] = [v / scale for v in work[col]]
+            for r in range(size):
+                if r != col and work[r][col] != 0.0:
+                    factor = work[r][col]
+                    work[r] = [v - factor * w for v, w in zip(work[r], work[col])]
+        return [row[size:] for row in work]
 
     def fit(self, X, y):
         grouped: Dict[str, List[List[float]]] = {}
         for row, label in zip(X, y):
             grouped.setdefault(str(label), []).append([float(v) for v in row])
         self.classes_ = sorted(grouped)
-        self.centroids_, self.variances_ = [], []
+        width = len(next(iter(grouped.values()))[0])
+        total = sum(len(rows) for rows in grouped.values())
+        self.means_ = []
+        cov = [[0.0] * width for _ in range(width)]
         for label in self.classes_:
             rows = grouped[label]
-            n = len(rows)
-            width = len(rows[0])
-            mean = [sum(r[i] for r in rows) / n for i in range(width)]
-            var = [
-                max(sum((r[i] - mean[i]) ** 2 for r in rows) / n, self.VAR_FLOOR)
-                for i in range(width)
-            ]
-            self.centroids_.append(mean)
-            self.variances_.append(var)
+            mean = [sum(r[i] for r in rows) / len(rows) for i in range(width)]
+            self.means_.append(mean)
+            for r in rows:
+                diff = [r[i] - mean[i] for i in range(width)]
+                for i in range(width):
+                    for j in range(width):
+                        cov[i][j] += diff[i] * diff[j]
+        denominator = max(total - len(self.classes_), 1)
+        cov = [[v / denominator for v in row] for row in cov]
+        spread = sum(cov[i][i] for i in range(width)) / width
+        alpha = min(max(self.shrinkage, 0.0), 1.0)
+        for i in range(width):
+            for j in range(width):
+                cov[i][j] *= (1.0 - alpha)
+            cov[i][i] += alpha * spread + 1e-9
+        inverse = self._invert(cov)
+        self.coef_, self.intercept_ = [], []
+        for mean in self.means_:
+            weights = [sum(inverse[i][j] * mean[j] for j in range(width)) for i in range(width)]
+            self.coef_.append(weights)
+            self.intercept_.append(-0.5 * sum(m * w for m, w in zip(mean, weights)))
         return self
 
+    @property
+    def feature_importances_(self) -> List[float]:
+        """How much each (standardized) feature differs between classes, sums to 1."""
+        if not self.coef_:
+            raise AttributeError("not fitted")
+        width = len(self.coef_[0])
+        spread = [max(c[i] for c in self.coef_) - min(c[i] for c in self.coef_) for i in range(width)]
+        total = sum(spread) or 1.0
+        return [v / total for v in spread]
+
     def _scores(self, row) -> List[float]:
-        variances = getattr(self, "variances_", None)
-        scores = []
-        for k, center in enumerate(self.centroids_):
-            if variances:
-                var = variances[k]
-                s = -0.5 * sum((a - b) ** 2 / v + math.log(v) for a, b, v in zip(row, center, var))
-            else:  # pickles from the first version
-                s = -0.5 * sum((a - b) ** 2 for a, b in zip(row, center))
-            scores.append(s)
-        return scores
+        return [
+            sum(w * v for w, v in zip(weights, row)) + bias
+            for weights, bias in zip(self.coef_, self.intercept_)
+        ]
 
     def predict(self, X):
         out = []
@@ -234,6 +377,8 @@ class NearestCentroid:
             total = sum(exps) or 1.0
             out.append([e / total for e in exps])
         return out
+
+NearestCentroid = PureLDA  # old name, kept so other modules that import it keep working
 
 # ---------------------------------------------------------------------------
 # time ordering + breath-window trimming
@@ -608,6 +753,7 @@ def _session_time_keys(frame):
 
     Local CSVs carry timestamp_ns, cloud rows carry _time (recorded_at); both come
     from the same sample, and (session, recorded_at) is unique in voc_readings.
+    Sensor values can't be compared directly: the database stores co2/voc1 as integers.
     """
     pd = _pandas()
     if "session" not in frame.columns:
@@ -645,7 +791,8 @@ class SmellClassifier:
         self.features: List[str] = model_feature_names(self._base_features())
         self.model_path = os.path.join(settings.data_dir, "breath_model.pkl")
 
-        self._lock = threading.Lock()
+        # Re-entrant: status() is called from code paths that may already hold it.
+        self._lock = threading.RLock()
         self.model: Any = None
         self.ready = False
         self.training = False
@@ -656,10 +803,19 @@ class SmellClassifier:
         self.source_rows = 0
         self.source_classes: Dict[str, int] = {}
         self.backend = "pending"
+        requested = getattr(settings, "model_type", None) or os.getenv("VOC_MODEL_TYPE")
+        self.model_type: str = normalize_model_type(requested) or MODEL_AUTO
         self.scaler: Optional[ColumnScaler] = None
         self.trained_version: Optional[str] = None
         self.human_dataset = False
         self.trim_stats: Dict[str, int] = {}
+
+        # live prediction state: resting baseline + short probability history
+        self._quiet_rows: deque = deque(maxlen=BASELINE_ROWS)
+        self._baseline: Optional[Dict[str, float]] = None
+        self._recent: deque = deque(maxlen=SMOOTH_WINDOW)
+        self._recent_classes: Optional[List[str]] = None
+        self.live_note: Optional[str] = None
 
         # Load off the main thread — importing sklearn/joblib on Windows can
         # sit silent for a minute and looks like the app is frozen.
@@ -698,7 +854,10 @@ class SmellClassifier:
                 self.trained_version = payload.get("trained_version")
                 self.human_dataset = bool(payload.get("human_dataset"))
                 self.trim_stats = dict(payload.get("trim_stats") or {})
-                self.backend = type(model).__name__
+                self.backend = payload.get("backend") or type(model).__name__
+                chosen = normalize_model_type(payload.get("model_type"))
+                if chosen:
+                    self.model_type = chosen
                 self.ready = True
         except Exception as exc:
             # A RandomForest pickle cannot be loaded if sklearn DLLs are blocked.
@@ -712,6 +871,8 @@ class SmellClassifier:
         _joblib().dump(
             {
                 "format": MODEL_FORMAT,
+                "model_type": self.model_type,
+                "backend": self.backend,
                 "model": self.model,
                 "features": self.features,
                 "metrics": self.metrics,
@@ -802,13 +963,14 @@ class SmellClassifier:
         features = [name for name in self._base_features() if name in raw.columns]
         if len(features) < 3:
             return None, []
-        keep = features + ["item"] + (["session"] if "session" in raw.columns else [])
+        base_cols = [c for c in raw.columns if c.startswith("base_") and c[5:] in GAS_CHANNELS]
+        keep = features + base_cols + ["item"] + (["session"] if "session" in raw.columns else [])
         frame = raw[keep].copy()
-        frame[features] = frame[features].apply(pd.to_numeric, errors="coerce")
+        frame[features + base_cols] = frame[features + base_cols].apply(pd.to_numeric, errors="coerce")
         frame = frame.replace([float("inf"), float("-inf")], float("nan"))
         frame["item"] = unify_item_labels(frame["item"].tolist())
         frame = frame[frame["item"] != ""]
-        frame = frame.dropna(subset=features + ["item"])
+        frame = frame.dropna(subset=features + base_cols + ["item"])
         if "session" in frame.columns:
             frame["session"] = frame["session"].fillna("unknown").astype(str)
         if frame.empty:
@@ -830,21 +992,39 @@ class SmellClassifier:
             self.last_error = message
         return self.status()
 
-    def _model_factory(self) -> Tuple[str, Callable[[], Any]]:
-        forest = _try_sklearn()
+    @staticmethod
+    def _model_factory(model_type: str, forest: Any) -> Tuple[str, Callable[[], Any], Optional[str]]:
+        """Return (backend id, model factory, note about a fallback or None)."""
+        if model_type == MODEL_LDA:
+            return MODEL_LDA, PureLDA, None
         if forest is not None:
-            return "random_forest", lambda: forest(**RF_PARAMS)
-        return "nearest_centroid", NearestCentroid
+            return MODEL_RF, lambda: forest(**RF_PARAMS), None
+        if model_type == MODEL_RF:
+            note = "random forest is unavailable (sklearn is blocked or missing) — LDA was used instead"
+        else:
+            note = "sklearn is unavailable — the automatic choice fell back to LDA"
+        return MODEL_LDA, PureLDA, note
 
-    def train(self, version: Optional[str] = None, human_dataset: bool = False) -> dict:
+    def train(self, version: Optional[str] = None, human_dataset: bool = False,
+              model_type: Optional[str] = None) -> dict:
+        """Train. `model_type` is 'auto' | 'random_forest' | 'lda'; None keeps the last choice."""
+        requested = self.model_type if model_type is None else normalize_model_type(model_type)
+        if requested is None:
+            with self._lock:
+                self.last_error = (
+                    f"unknown model_type {model_type!r}; choose one of: {', '.join(MODEL_CHOICES)}"
+                )
+            return self.status()
         with self._lock:
-            if self.training:
-                return self.status()
-            self.training = True
-            self.last_error = None
+            busy = self.training
+            if not busy:
+                self.training = True
+                self.last_error = None
+        if busy:  # already training: report, don't wait and don't start a second run
+            return self.status()
 
         try:
-            return self._train_unlocked(version, human_dataset=bool(human_dataset))
+            return self._train_unlocked(version, human_dataset=bool(human_dataset), model_type=requested)
         except Exception as exc:  # never leave the UI stuck on "training"
             log.exception("training failed")
             with self._lock:
@@ -854,11 +1034,14 @@ class SmellClassifier:
             with self._lock:
                 self.training = False
 
-    def _train_unlocked(self, version: Optional[str] = None, human_dataset: bool = False) -> dict:
+    def _train_unlocked(self, version: Optional[str] = None, human_dataset: bool = False,
+                        model_type: str = MODEL_AUTO) -> dict:
         csv_df = self._load_csv()
         cloud_df = self._load_cloud(version)
         raw, duplicates = self._merge_sources(csv_df, cloud_df)
         raw = _sort_chronological(raw)
+        # resting baseline per session, computed on the FULL recording (before trimming)
+        raw, unsure_baselines = add_session_baselines(raw)
 
         trim_stats = {"dropped": 0, "kept": int(len(raw)), "sessions_trimmed": 0, "sessions_full": 0}
         if human_dataset and raw is not None and not raw.empty:
@@ -877,6 +1060,11 @@ class SmellClassifier:
                 version, human_dataset, trim_stats, len(frame), dict(counts))
 
         warnings: List[str] = []
+        if unsure_baselines:
+            warnings.append(
+                "these sessions did not start at rest (eCO2 > %d in the first rows), so their baseline is "
+                "a guess: %s" % (QUIET_CO2, ", ".join(sorted(unsure_baselines)[:5]))
+            )
         dropped_classes = {label: c for label, c in counts.items() if c < MIN_PER_CLASS}
         if dropped_classes:
             frame = frame[~frame["item"].isin(dropped_classes)].reset_index(drop=True)
@@ -901,12 +1089,24 @@ class SmellClassifier:
 
         y = frame["item"].astype(str).tolist()
         groups = frame["session"].tolist() if "session" in frame.columns else list(y)
-        engineered = [engineer_sample(r) for r in frame[base].to_dict("records")]
+        records = frame.to_dict("records")
+        engineered = [
+            engineer_sample(r, {c: r.get("base_" + c) for c in GAS_CHANNELS})
+            for r in records
+        ]
+        if any(name not in engineered[0] for name in names):
+            return self._fail("baseline features could not be built (missing gas channels)",
+                              version, human_dataset, trim_stats, len(frame), source_classes)
         X = [[row[name] for name in names] for row in engineered]
         modes = {name: PREP_STD for name in names}
 
         # ---- honest evaluation (out-of-fold) --------------------------------
-        backend, make_model = self._model_factory()
+        # sklearn is only imported when the random forest could be used, so choosing
+        # LDA never touches (and is never blocked by) the compiled sklearn files.
+        forest = None if model_type == MODEL_LDA else _try_sklearn()
+        backend, make_model, model_note = self._model_factory(model_type, forest)
+        if model_note:
+            warnings.append(model_note)
         strategy, folds, split_info = _make_folds(y, groups)
         oof = _cv_predict(X, y, names, folds, modes, make_model)
         scored = [(t, p) for t, p in zip(y, oof) if p is not None]
@@ -918,6 +1118,20 @@ class SmellClassifier:
         report = _classification_report(y_true, y_pred)
         accuracy = float(report["accuracy"])
         baseline = max(counts.values()) / len(y)
+
+        # Score every algorithm that is cheap to run here, so the choice can be made on evidence.
+        comparison: Dict[str, dict] = {
+            backend: {"accuracy": accuracy, "macro_f1": float(report["macro avg"]["f1-score"]),
+                      "selected": True},
+        }
+        if backend == MODEL_RF:
+            other = _cv_predict(X, y, names, folds, modes, PureLDA)
+            pairs = [(t, p) for t, p in zip(y, other) if p is not None]
+            if pairs:
+                other_report = _classification_report([t for t, _ in pairs], [p for _, p in pairs])
+                comparison[MODEL_LDA] = {"accuracy": float(other_report["accuracy"]),
+                                         "macro_f1": float(other_report["macro avg"]["f1-score"]),
+                                         "selected": False}
 
         # Would temperature / humidity alone have "predicted" the label?
         env_cols = [c for c in base if c in ENV_FIELDS]
@@ -961,6 +1175,7 @@ class SmellClassifier:
             self.features = features
             self.scaler = scaler
             self.backend = backend
+            self.model_type = model_type
             self.ready = True
             self.last_trained_at = time.time()
             self.trained_version = version
@@ -969,6 +1184,7 @@ class SmellClassifier:
             self.last_error = None
             self.source_rows = int(len(frame))
             self.source_classes = source_classes
+            self._recent.clear()
             self.metrics = {
                 "samples": self.source_rows,
                 "classes": source_classes,
@@ -980,11 +1196,16 @@ class SmellClassifier:
                 "importances": importances,
                 "features": list(features),
                 "backend": backend,
+                "model_type": model_type,
+                "model_note": model_note,
+                "comparison": comparison,
                 "scaling": scaler.summary(),
                 "split": {"strategy": strategy, "evaluated_rows": len(scored), **split_info},
                 "warnings": warnings,
                 "environment_only_accuracy": env_accuracy,
                 "excluded_features": [] if INCLUDE_ENVIRONMENT else list(ENV_FIELDS),
+                "baseline": {"quiet_co2": QUIET_CO2, "rows": BASELINE_ROWS,
+                             "smooth_window": SMOOTH_WINDOW, "unsure_sessions": len(unsure_baselines)},
                 "dropped_classes": dropped_classes,
                 "duplicates_removed": duplicates,
                 "csv_rows": csv_rows,
@@ -993,15 +1214,16 @@ class SmellClassifier:
                 "human_dataset": human_dataset,
                 "trim": trim_stats,
             }
-            try:
-                self._save()
-            except Exception as exc:
-                log.warning("could not save model: %s", exc)
+        # Disk write outside the lock so live predictions / status polls never wait on it.
+        try:
+            self._save()
+        except Exception as exc:
+            log.warning("could not save model: %s", exc)
 
         log.info(
-            "trained (%s) on %d samples / %d classes: %s accuracy=%.3f macroF1=%.3f "
+            "trained (%s, requested %s) on %d samples / %d classes: %s accuracy=%.3f macroF1=%.3f "
             "(baseline %.3f, human=%s, trimmed=%s, duplicates=%d)",
-            backend, self.source_rows, len(counts), strategy, accuracy,
+            backend, model_type, self.source_rows, len(counts), strategy, accuracy,
             self.metrics["macro_f1"], baseline, human_dataset, trim_stats.get("dropped", 0), duplicates,
         )
         for message in warnings:
@@ -1012,25 +1234,81 @@ class SmellClassifier:
         self, on_done: Optional[Callable[[dict], None]] = None,
         version: Optional[str] = None,
         human_dataset: Optional[bool] = None,
+        model_type: Optional[str] = None,
     ) -> None:
         if human_dataset is None:
             human_dataset = self.human_dataset
 
         def run() -> None:
-            result = self.train(version, human_dataset=bool(human_dataset))
+            result = self.train(version, human_dataset=bool(human_dataset), model_type=model_type)
             if on_done:
                 on_done(result)
 
         threading.Thread(target=run, name="voc-train", daemon=True).start()
 
-    def predict(self, sample: Dict[str, float]) -> Optional[dict]:
+    # -- live baseline -----------------------------------------------------
+    def reset_baseline(self) -> None:
+        """Forget the resting baseline (call when the sensor is moved / re-warmed)."""
+        with self._lock:
+            self._quiet_rows.clear()
+            self._baseline = None
+            self._recent.clear()
+            self.live_note = "waiting for a resting baseline"
+
+    def set_baseline(self, sample: Dict[str, Any]) -> bool:
+        """Use this sample's gas values as the resting baseline."""
+        values = {name: _num(sample.get(name)) for name in GAS_CHANNELS}
+        values = {k: v for k, v in values.items() if v is not None}
+        if not values:
+            return False
+        with self._lock:
+            self._quiet_rows.clear()
+            self._quiet_rows.append(values)
+            self._baseline = dict(values)
+            self._recent.clear()
+        return True
+
+    def _track_baseline(self, sample: Dict[str, Any]) -> None:
+        """Called with the lock held. Quiet rows update the baseline and start a new breath."""
+        row = {name: _num(sample.get(name)) for name in GAS_CHANNELS}
+        self._quiet_rows.append({k: v for k, v in row.items() if v is not None})
+        baseline: Dict[str, float] = {}
+        for name in GAS_CHANNELS:
+            values = [r[name] for r in self._quiet_rows if name in r]
+            if values:
+                baseline[name] = _median_of(values)
+        self._baseline = baseline or None
+        self._recent.clear()
+
+    def predict(self, sample: Dict[str, float], baseline: Optional[Dict[str, float]] = None) -> Optional[dict]:
+        """Classify one live reading.
+
+        Gas values are compared with the resting baseline. Unless a `baseline`
+        dict is passed, it is tracked automatically from quiet readings
+        (eCO2 <= QUIET_CO2), so the sensor should rest for a few seconds before
+        each blow. Returns None until a baseline and a model exist.
+        """
         with self._lock:
             model = self.model
             ready = self.ready
             scaler = self.scaler
         if not ready or model is None or scaler is None:
             return None
-        values = scaler.transform_row(engineer_sample(sample))
+
+        co2 = _num(sample.get("co2"))
+        quiet = co2 is not None and co2 <= QUIET_CO2
+        with self._lock:
+            if baseline is not None:
+                self._baseline = {k: v for k, v in ((n, _num(baseline.get(n))) for n in GAS_CHANNELS) if v is not None}
+            elif quiet:
+                self._track_baseline(sample)
+            active = dict(self._baseline) if self._baseline else None
+            if active is None:
+                self.live_note = "waiting for a resting baseline (keep the sensor at rest for a few seconds)"
+        if active is None:
+            return None
+
+        values = scaler.transform_row(engineer_sample(sample, active))
         if values is None:
             return None
         try:
@@ -1039,14 +1317,24 @@ class SmellClassifier:
         except Exception as exc:
             log.warning("predict failed: %s", exc)
             return None
-        label = classes[proba.index(max(proba))]
+
+        with self._lock:
+            if self._recent_classes != classes:
+                self._recent.clear()
+                self._recent_classes = classes
+            self._recent.append(proba)
+            count = len(self._recent)
+            averaged = [sum(p[i] for p in self._recent) / count for i in range(len(classes))]
+            self.live_note = None
+        label = classes[averaged.index(max(averaged))]
         ranking = sorted(
-            ({"item": cls, "confidence": round(p * 100, 1)} for cls, p in zip(classes, proba)),
+            ({"item": cls, "confidence": round(p * 100, 1)} for cls, p in zip(classes, averaged)),
             key=lambda item: item["confidence"],
             reverse=True,
         )
         item, confidence, ranking = unify_ranking(ranking, label)
-        result = {"item": item, "confidence": confidence, "ranking": ranking}
+        result = {"item": item, "confidence": confidence, "ranking": ranking,
+                  "samples_averaged": count, "at_rest": quiet}
         with self._lock:
             self.last_prediction = result
         return result
@@ -1063,6 +1351,10 @@ class SmellClassifier:
                 "model_path": self.model_path if self.ready else None,
                 "features": list(self.features),
                 "backend": self.backend,
+                "model_type": self.model_type,
+                "available_models": available_models(),
                 "trained_version": self.trained_version,
                 "human_dataset": self.human_dataset,
+                "baseline": dict(self._baseline) if self._baseline else None,
+                "live_note": self.live_note,
             }

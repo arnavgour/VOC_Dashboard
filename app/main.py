@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .classifier import SmellClassifier
+from .classifier import SmellClassifier, available_models, normalize_model_type
 from .collector import Collector, is_cloud_recording
 from .config import settings
 from .store import CloudStore
@@ -215,6 +215,7 @@ class SaveBody(BaseModel):
 class TrainBody(BaseModel):
     version: Optional[str] = None
     human_dataset: bool = False
+    model_type: Optional[str] = None  # "auto" | "random_forest" | "lda"; None keeps the last choice
 
 
 class SourceBody(BaseModel):
@@ -364,7 +365,10 @@ def _delete_recording(filename: str) -> dict:
         raise HTTPException(status_code=400, detail=str(exc))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="recording not found")
-    classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
+    classifier.train_async(
+        lambda status: _broadcast_from_thread({"type": "model", "model": status}),
+        version=classifier.trained_version,
+    )
     return result
 
 
@@ -375,7 +379,10 @@ def _delete_item(name: str) -> dict:
         raise HTTPException(status_code=400, detail=str(exc))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="item not found")
-    classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
+    classifier.train_async(
+        lambda status: _broadcast_from_thread({"type": "model", "model": status}),
+        version=classifier.trained_version,
+    )
     return result
 
 
@@ -438,7 +445,20 @@ def get_model():
 
 @app.post("/api/model/train")
 def post_model_train(body: TrainBody = TrainBody()):
-    status = classifier.train(body.version, human_dataset=body.human_dataset)
+    if body.model_type is not None and normalize_model_type(body.model_type) is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"model_type must be one of: {', '.join(m['id'] for m in available_models())}",
+        )
+    # Train in the background so a slow machine never leaves the request (and the
+    # Retrain button) hanging; the result arrives over the WebSocket as a "model" message.
+    classifier.train_async(
+        lambda status: _broadcast_from_thread({"type": "model", "model": status}),
+        version=body.version,
+        human_dataset=body.human_dataset,
+        model_type=body.model_type,
+    )
+    status = {**classifier.status(), "training": True}
     _broadcast_from_thread({"type": "model", "model": status})
     return status
 

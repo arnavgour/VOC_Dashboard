@@ -102,6 +102,14 @@
           <span>Training version</span>
           <select id="train-version"><option value="">All versions</option></select>
         </label>
+        <label class="field">
+          <span>Model</span>
+          <select id="model-type">
+            <option value="auto">Automatic (random forest if available, otherwise LDA)</option>
+            <option value="random_forest">Random forest</option>
+            <option value="lda">Linear discriminant analysis (LDA)</option>
+          </select>
+        </label>
         <label class="check-row" title="Use gas sensors only and trim quiet samples before/after a breath">
           <input type="checkbox" id="human-dataset">
           <span>Human / breath dataset</span>
@@ -170,6 +178,6 @@
       </section>
     </section>
   </main>
-  <script src="/static/app.js?v=clf3"></script>
+  <script src="/static/app.js?v=clf4"></script>
 </body>
 </html>
