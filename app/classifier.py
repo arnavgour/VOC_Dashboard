@@ -603,6 +603,27 @@ def _confusion(y_true: List[str], y_pred: List[str]) -> Dict[str, Dict[str, int]
         row[p] = row.get(p, 0) + 1
     return table
 
+def _session_time_keys(frame):
+    """'session|epoch-ms' per row, or None when the frame has no usable timestamps.
+
+    Local CSVs carry timestamp_ns, cloud rows carry _time (recorded_at); both come
+    from the same sample, and (session, recorded_at) is unique in voc_readings.
+    """
+    pd = _pandas()
+    if "session" not in frame.columns:
+        return None
+    if "timestamp_ns" in frame.columns:
+        ms = (pd.to_numeric(frame["timestamp_ns"], errors="coerce") / 1e6).round()
+    elif "_time" in frame.columns:
+        stamps = pd.to_datetime(frame["_time"], utc=True, errors="coerce")
+        ms = ((stamps - pd.Timestamp("1970-01-01", tz="UTC")) / pd.Timedelta(milliseconds=1)).round()
+    else:
+        return None
+    if ms.isna().all():
+        return None
+    return frame["session"].astype(str) + "|" + ms.astype("Int64").astype(str)
+
+
 def _row_keys(frame, columns: List[str]):
     """One string key per row (values rounded) plus an occurrence counter."""
     pd = _pandas()
@@ -642,7 +663,12 @@ class SmellClassifier:
 
         # Load off the main thread — importing sklearn/joblib on Windows can
         # sit silent for a minute and looks like the app is frozen.
-        threading.Thread(target=self._load, name="voc-model-load", daemon=True).start()
+        self._loader = threading.Thread(target=self._load, name="voc-model-load", daemon=True)
+        self._loader.start()
+
+    def wait_loaded(self, timeout: Optional[float] = None) -> None:
+        """Block until the saved model (if any) has been loaded from disk."""
+        self._loader.join(timeout)
 
     def _base_features(self) -> List[str]:
         return list(self.settings.field_names) or list(DEFAULT_FEATURES)
@@ -742,13 +768,20 @@ class SmellClassifier:
         have_cloud = cloud_df is not None and not cloud_df.empty
         duplicates = 0
         if have_csv and have_cloud:
-            cols = [c for c in ("session", "item", *self._base_features())
-                    if c in csv_df.columns and c in cloud_df.columns]
-            if "item" in cols and len(cols) >= 3:
-                local = set(_row_keys(csv_df, cols))
-                fresh = ~_row_keys(cloud_df, cols).isin(local)
+            csv_keys = _session_time_keys(csv_df)
+            cloud_keys = _session_time_keys(cloud_df)
+            if csv_keys is not None and cloud_keys is not None:
+                fresh = ~cloud_keys.isin(set(csv_keys))
                 duplicates = int((~fresh).sum())
                 cloud_df = cloud_df[fresh]
+            else:
+                cols = [c for c in ("session", "item", *self._base_features())
+                        if c in csv_df.columns and c in cloud_df.columns]
+                if "item" in cols and len(cols) >= 3:
+                    local = set(_row_keys(csv_df, cols))
+                    fresh = ~_row_keys(cloud_df, cols).isin(local)
+                    duplicates = int((~fresh).sum())
+                    cloud_df = cloud_df[fresh]
         parts = [p for p in (csv_df if have_csv else None, cloud_df if have_cloud else None)
                  if p is not None and not p.empty]
         raw = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()

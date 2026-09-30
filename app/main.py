@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 from typing import List, Optional, Set
 
@@ -154,9 +155,10 @@ async def lifespan(app: FastAPI):
             }
         )
         if session.samples > 0:
+            # Keep the scope last chosen on the Classify tab (version + breath mode).
             classifier.train_async(
                 lambda status: _broadcast_from_thread({"type": "model", "model": status}),
-                version=session.version or None,
+                version=classifier.trained_version,
             )
 
     collector.on_session_end = _on_session_end
@@ -165,8 +167,12 @@ async def lifespan(app: FastAPI):
     cloud.start()
     if not cloud.enabled:
         log.warning("Supabase is not configured; data will only be saved to CSV")
-    if not classifier.ready:
-        classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
+    def _train_if_no_saved_model() -> None:
+        classifier.wait_loaded()
+        if not classifier.ready:
+            classifier.train_async(lambda status: _broadcast_from_thread({"type": "model", "model": status}))
+
+    threading.Thread(target=_train_if_no_saved_model, name="voc-startup-train", daemon=True).start()
 
     fanout = asyncio.create_task(_fanout())
     _start_source("simulate" if os.getenv("VOC_SIMULATE") == "1" else "serial")

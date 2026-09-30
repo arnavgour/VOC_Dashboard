@@ -320,6 +320,16 @@ button.reject {
 }
 .model-meta dt { color: var(--muted); font-size: 11px; text-transform: uppercase; }
 .model-meta dd { margin: 2px 0 0; font-family: "IBM Plex Mono", monospace; overflow: hidden; text-overflow: ellipsis; }
+.model-warnings {
+  margin: 10px 0 0;
+  padding: 8px 10px 8px 26px;
+  border-radius: 8px;
+  background: rgba(255, 179, 71, 0.08);
+  color: var(--warn);
+  font-size: 12px;
+  display: grid;
+  gap: 4px;
+}
 
 .tiles {
   display: grid;

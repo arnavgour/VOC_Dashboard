@@ -303,7 +303,7 @@ function renderModel(model) {
     empty.classList.remove("hidden");
     live.classList.add("hidden");
     empty.textContent = model.last_error
-      || "Record at least two different smells. When you stop a session the model retrains automatically.";
+      || "Record at least two different smells. When you save a recording the model retrains automatically.";
   } else if (model.last_prediction) {
     renderPrediction(model.last_prediction);
   } else {
@@ -324,22 +324,40 @@ function renderModel(model) {
       : modes.every((mode) => mode === "standardize")
         ? "z-score"
         : "mixed";
-  const dropped = (scale.dropped || []).join(", ") || "—";
+  const dropped = [...new Set([...(m.excluded_features || []), ...(scale.dropped || [])])].join(", ") || "—";
   const trim = m.trim || {};
   const human = model.human_dataset || m.human_dataset;
   const trimNote = human
     ? `${trim.dropped ?? 0} pre/post-blow dropped`
     : "off";
+  const pct = (value) => (value != null ? (value * 100).toFixed(1) + "%" : "—");
+  const split = m.split || {};
+  const evalLabel = split.strategy === "session_holdout"
+    ? `new sessions (${split.folds} folds)`
+    : split.strategy === "blocked_time"
+      ? `within session (${split.folds} folds)`
+      : "—";
+  const evalTitle = split.strategy === "session_holdout"
+    ? "Whole recording sessions were held out and predicted"
+    : "Contiguous chunks of each session were held out (with a gap) and predicted";
   meta.innerHTML = `
     <div><dt>Samples</dt><dd>${m.samples ?? 0}</dd></div>
     <div><dt>Classes</dt><dd>${classes}</dd></div>
-    <div><dt>Accuracy</dt><dd>${m.accuracy != null ? (m.accuracy * 100).toFixed(1) + "%" : "—"}</dd></div>
+    <div><dt>Accuracy</dt><dd>${pct(m.accuracy)}</dd></div>
+    <div><dt>Macro F1</dt><dd>${m.macro_f1 != null ? m.macro_f1.toFixed(2) : "—"}</dd></div>
+    <div title="Accuracy of always guessing the most common label"><dt>Baseline</dt><dd>${pct(m.baseline_accuracy)}</dd></div>
+    <div title="${esc(evalTitle)}"><dt>Tested on</dt><dd>${esc(evalLabel)}</dd></div>
     <div><dt>Version</dt><dd>${esc(model.trained_version || "All data")}</dd></div>
     <div><dt>Human</dt><dd>${human ? "breath mode" : "off"}</dd></div>
     <div><dt>Trim</dt><dd>${esc(trimNote)}</dd></div>
     <div><dt>Scale</dt><dd>${esc(scaleLabel)}</dd></div>
-    <div><dt>Dropped</dt><dd>${esc(dropped)}</dd></div>
+    <div title="Sensor fields not used by the model"><dt>Excluded</dt><dd>${esc(dropped)}</dd></div>
+    <div><dt>Trained</dt><dd>${model.last_trained_at ? new Date(model.last_trained_at * 1000).toLocaleTimeString() : "—"}</dd></div>
   `;
+  const warnings = document.getElementById("model-warnings");
+  const notes = model.ready ? (m.warnings || []) : [];
+  warnings.innerHTML = notes.map((note) => `<li>${esc(note)}</li>`).join("");
+  warnings.classList.toggle("hidden", !notes.length);
   const humanBox = document.getElementById("human-dataset");
   if (humanBox && !humanBox.dataset.touched) {
     humanBox.checked = !!human;
@@ -636,17 +654,23 @@ document.getElementById("btn-record").addEventListener("click", async () => {
     return;
   }
   const duration = document.getElementById("duration").value;
-  const resp = await fetch("/api/record/start", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      item,
-      notes: document.getElementById("notes").value,
-      version: document.getElementById("version").value.trim() || null,
-      duration_s: duration ? Number(duration) : null,
-    }),
-  });
-  if (!resp.ok) alert((await resp.json()).detail);
+  let resp;
+  try {
+    resp = await fetch("/api/record/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        item,
+        notes: document.getElementById("notes").value,
+        version: document.getElementById("version").value.trim() || null,
+        duration_s: duration ? Number(duration) : null,
+      }),
+    });
+  } catch {
+    alert("Dashboard server is not reachable — is `python -m app.main` still running?");
+    return;
+  }
+  if (!resp.ok) alert((await resp.json().catch(() => ({}))).detail || `Could not start recording (HTTP ${resp.status})`);
 });
 
 document.getElementById("btn-save").addEventListener("click", async () => {
@@ -684,19 +708,33 @@ document.getElementById("btn-reject").addEventListener("click", async () => {
 });
 
 document.getElementById("btn-train").addEventListener("click", async () => {
+  const btn = document.getElementById("btn-train");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "Training…";
   document.getElementById("pill-model").textContent = "Train";
   document.getElementById("pill-model").className = "stat warn";
   const humanBox = document.getElementById("human-dataset");
   localStorage.setItem("voc-human-dataset", humanBox.checked ? "1" : "0");
-  const status = await (await fetch("/api/model/train", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      version: document.getElementById("train-version").value || null,
-      human_dataset: humanBox.checked,
-    }),
-  })).json();
-  renderModel(status);
+  try {
+    const resp = await fetch("/api/model/train", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        version: document.getElementById("train-version").value || null,
+        human_dataset: humanBox.checked,
+      }),
+    });
+    const status = await resp.json();
+    if (!resp.ok) throw new Error(status.detail || `HTTP ${resp.status}`);
+    renderModel(status);
+  } catch (err) {
+    alert(`Retrain failed: ${err.message || err}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Retrain";
+    refreshVersions();
+  }
 });
 
 document.getElementById("human-dataset").addEventListener("change", (ev) => {
@@ -717,7 +755,10 @@ function connect() {
     else if (msg.type === "status_full") applyStatus(msg.status);
     else if (msg.type === "session") {
       setRecording(msg.recording, msg.session, msg.pending);
-      if (msg.saved) refreshRecordings();
+      if (msg.saved) {
+        refreshRecordings();
+        refreshVersions();
+      }
     }
     else if (msg.type === "model") renderModel(msg.model);
   };

@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=supabase1">
+  <link rel="stylesheet" href="/static/style.css?v=clf2">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
 <body>
@@ -106,10 +106,10 @@
           <input type="checkbox" id="human-dataset">
           <span>Human / breath dataset</span>
         </label>
-        <p class="hint">When enabled, training ignores temperature, humidity and pressure, and drops the quiet samples before someone starts blowing and after they stop. Background sessions with no gas rise are kept in full.</p>
+        <p class="hint">When enabled, training drops the quiet samples before someone starts blowing and after they stop. Background sessions with no gas rise are kept in full. Temperature, humidity and pressure are always left out because they identify the room, not the smell. Accuracy is measured on held-out data the model never saw.</p>
         <p class="hint">This tab takes over the Wio screen (TAKEOVER) and shows the live prediction. It pings every few seconds so the board keeps the display.</p>
         <div id="pred-empty" class="pred-empty">
-          Record at least two different smells on Capture. The model retrains when you stop.
+          Record at least two different smells on Capture. The model retrains when you save a recording.
         </div>
         <div id="pred-live" class="pred-live hidden">
           <div class="pred-label" id="pred-item">—</div>
@@ -118,6 +118,7 @@
           <ul id="pred-ranks" class="ranks"></ul>
         </div>
         <dl class="model-meta" id="model-meta"></dl>
+        <ul class="model-warnings hidden" id="model-warnings"></ul>
       </article>
     </section>
 
@@ -169,6 +170,6 @@
       </section>
     </section>
   </main>
-  <script src="/static/app.js?v=supabase1"></script>
+  <script src="/static/app.js?v=clf3"></script>
 </body>
 </html>
