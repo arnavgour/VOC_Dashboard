@@ -9,9 +9,11 @@ They are written through SerialSource.write_line — never by opening a second p
   CLEAR                      blank the screen
   TEXT:<row>:<text>          rows 0-8, ~26 characters
   MSG:<text>                 13-char Arduino-mode status line
+  PRED:<conf>:<item>         prediction card (voc_sensor.ino); conf -1 = listening.
+                             Sketches without PRED ignore it and show the TEXT rows.
 """
 
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 SendFn = Callable[[str], bool]
 
@@ -19,16 +21,26 @@ PING_INTERVAL_S = 3.0
 TEXT_WIDTH = 26
 MSG_WIDTH = 13
 TEXT_ROWS = 9
+BAR_WIDTH = 20
 
 
 def clip(text: str, width: int) -> str:
     return (text or "").replace("\n", " ").replace("\r", " ")[:width]
 
 
+def confidence_level(conf: int) -> str:
+    if conf >= 70:
+        return "HIGH"
+    if conf >= 40:
+        return "MEDIUM"
+    return "LOW"
+
+
 class WioLcd:
     def __init__(self, send: Optional[SendFn] = None):
         self.send_fn = send
         self._last_rows = {}
+        self._last_pred: Optional[Tuple[str, int]] = None
 
     def bind(self, send: Optional[SendFn]) -> None:
         self.send_fn = send
@@ -55,6 +67,7 @@ class WioLcd:
 
     def clear(self) -> bool:
         self._last_rows = {}
+        self._last_pred = None
         return self.send("CLEAR")
 
     def message(self, text: str) -> bool:
@@ -73,43 +86,40 @@ class WioLcd:
     def enable_classify(self) -> bool:
         """Take the screen for the Classify tab."""
         self._last_rows = {}
+        self._last_pred = None
         ok = self.on()
         ok = self.takeover() and ok
         ok = self.clear() and ok
-        ok = self.text(0, "CLASSIFY") and ok
-        ok = self.text(2, "Listening") and ok
-        return ok
+        return self.show_prediction(None) and ok
 
     def disable(self) -> bool:
         self._last_rows = {}
+        self._last_pred = None
         self.release()
         return self.off()
 
     def show_prediction(self, prediction: Optional[dict]) -> bool:
+        """Show only the top prediction and its confidence."""
         if prediction and prediction.get("item"):
-            item = clip(str(prediction["item"]), TEXT_WIDTH)
-            conf = float(prediction.get("confidence") or 0)
-            ranking = prediction.get("ranking") or []
-            second = ""
-            if len(ranking) > 1:
-                other = ranking[1]
-                second = clip(
-                    f"{other.get('item', '')} {float(other.get('confidence') or 0):.0f}%",
-                    TEXT_WIDTH,
-                )
-            return all(
-                (
-                    self.text(0, "CLASSIFY"),
-                    self.text(2, item),
-                    self.text(4, f"{conf:.0f}%"),
-                    self.text(6, second),
-                )
-            )
-        return all(
-            (
-                self.text(0, "CLASSIFY"),
-                self.text(2, "Listening"),
-                self.text(4, ""),
-                self.text(6, ""),
-            )
-        )
+            item = clip(str(prediction["item"]).replace(":", " ").strip(), TEXT_WIDTH)
+            conf = max(0, min(100, int(round(float(prediction.get("confidence") or 0)))))
+        else:
+            item, conf = "", -1
+        if self._last_pred == (item, conf):
+            return True
+        self._last_pred = (item, conf)
+
+        ok = self.send(f"PRED:{conf}:{item}")
+        if conf < 0:
+            rows = {0: "CLASSIFY", 2: "Listening...", 4: "", 6: ""}
+        else:
+            bar = "#" * max(1, int(round(conf * BAR_WIDTH / 100)))
+            rows = {
+                0: "CLASSIFY",
+                2: item.upper(),
+                4: f"{bar}  {conf}%",
+                6: f"Confidence: {confidence_level(conf)}",
+            }
+        for row, text in rows.items():
+            ok = self.text(row, text) and ok
+        return ok
